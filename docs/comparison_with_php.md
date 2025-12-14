@@ -197,6 +197,23 @@ URL_EXCLUDE_PARAMS=...      → URL 参数过滤
 - **IP/URL 处理始终生效**：IPProcessor 和 URLNormalizer 在每个请求中调用
 - 默认配置下模块为 no-op，通过环境变量渐进启用
 
+## StarRocks 表设计差异
+
+### log_conversion 双写策略
+
+PHP Matomo 的 `log_conversion` 表有两个唯一约束：
+- PRIMARY KEY: `(idvisit, idgoal, buster)`
+- UNIQUE KEY: `(idsite, idorder)`
+
+由于 StarRocks PRIMARY KEY 表只能有一个主键，Go 实现采用**双写策略**：
+
+| 表 | PRIMARY KEY | 用途 |
+|---|------------|------|
+| `log_conversion` | `(idvisit, idgoal, buster)` | 转化去重 |
+| `log_conversion_order` | `(idsite, idorder)` | 订单去重 |
+
+详见 `docs/php-go-tracker-13-schema-mapping.md`。
+
 ## 附加缺失/简化功能（采集侧）
 
 - 服务端 Cookie：Matomo PHP 会回写 `_pk_id/_pk_ses`；Go 不设置 Cookie，完全依赖客户端 JS（设计决定）。
