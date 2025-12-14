@@ -1,0 +1,45 @@
+[Unit]
+Description=Matomo Receiver - High-performance Tracking API
+Documentation=https://github.com/beneo/matomo-receiver
+After=network.target redis.service
+
+[Service]
+Type=simple
+User=matomo
+Group=matomo
+WorkingDirectory=/opt/matomo-receiver
+
+# Environment file (recommended)
+EnvironmentFile=/opt/matomo-receiver/.env
+
+# Binary path
+ExecStart=/opt/matomo-receiver/bin/matomo-receiver
+
+# Graceful shutdown (send SIGTERM, wait 30s)
+ExecStop=/bin/kill -SIGTERM $MAINPID
+TimeoutStopSec=30
+
+# Restart policy
+Restart=on-failure
+RestartSec=5
+StartLimitInterval=60
+StartLimitBurst=3
+
+# Logging to journald (then forward to file via rsyslog or journald)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=matomo-receiver
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/matomo-receiver/logs /opt/matomo-receiver/data
+
+# Resource limits
+LimitNOFILE=65535
+LimitNPROC=4096
+
+[Install]
+WantedBy=multi-user.target

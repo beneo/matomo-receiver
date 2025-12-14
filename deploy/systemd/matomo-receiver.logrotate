@@ -1,0 +1,25 @@
+# /etc/logrotate.d/matomo-receiver
+# Log rotation for Matomo Receiver - 7 day retention
+
+/opt/matomo-receiver/logs/*.log {
+    daily
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 matomo matomo
+    dateext
+    dateformat -%Y%m%d
+    sharedscripts
+    postrotate
+        # Send SIGHUP to reload (if using file logging)
+        systemctl kill -s HUP matomo-receiver.service 2>/dev/null || true
+    endscript
+}
+
+# For journald logs, use journald.conf instead:
+# /etc/systemd/journald.conf.d/matomo-receiver.conf
+# [Journal]
+# MaxRetentionSec=7day
+# SystemMaxUse=1G

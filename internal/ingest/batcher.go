@@ -1,0 +1,130 @@
+package ingest
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/cloudwego/hertz/pkg/common/hlog"
+	"go.opentelemetry.io/otel/attribute"
+
+	"github.com/beneo/matomo-receiver/internal/model"
+	"github.com/beneo/matomo-receiver/internal/obs"
+)
+
+var (
+	// ErrQueueFull indicates the channel is full and the event cannot be enqueued.
+	ErrQueueFull = errors.New("ingest queue is full")
+)
+
+// Sink is implemented by storage backends.
+type Sink interface {
+	Insert(ctx context.Context, events []model.Event) error
+}
+
+// Batcher buffers events and flushes them in batches.
+type Batcher struct {
+	sink          Sink
+	batchSize     int
+	flushInterval time.Duration
+	flushTimeout  time.Duration
+	queue         chan model.Event
+	stop          chan struct{}
+	wg            sync.WaitGroup
+}
+
+// NewBatcher creates a batcher with the given settings.
+func NewBatcher(sink Sink, batchSize int, flushInterval time.Duration, queueSize int, flushTimeout time.Duration) *Batcher {
+	if batchSize <= 0 {
+		batchSize = 200
+	}
+	if queueSize <= 0 {
+		queueSize = 1000
+	}
+	if flushInterval <= 0 {
+		flushInterval = 3 * time.Second
+	}
+	if flushTimeout <= 0 {
+		flushTimeout = 3 * time.Second
+	}
+	return &Batcher{
+		sink:          sink,
+		batchSize:     batchSize,
+		flushInterval: flushInterval,
+		flushTimeout:  flushTimeout,
+		queue:         make(chan model.Event, queueSize),
+		stop:          make(chan struct{}),
+	}
+}
+
+// Start launches the background flushing goroutine.
+func (b *Batcher) Start() {
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		ticker := time.NewTicker(b.flushInterval)
+		defer ticker.Stop()
+
+		var batch []model.Event
+		flush := func() {
+			if len(batch) == 0 {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), b.flushTimeout)
+			defer cancel()
+
+			// 创建 flush span
+			ctx, span := obs.StartSpan(ctx, "batcher.flush",
+				attribute.Int("batch_size", len(batch)),
+			)
+			defer span.End()
+
+			start := time.Now()
+			err := b.sink.Insert(ctx, batch)
+			obs.ObserveBatch(len(batch), err, time.Since(start))
+			if err != nil {
+				obs.RecordError(ctx, err)
+				hlog.CtxErrorf(ctx, "batch insert failed: size=%d err=%v", len(batch), err)
+			}
+			batch = batch[:0]
+		}
+
+		for {
+			select {
+			case evt := <-b.queue:
+				batch = append(batch, evt)
+				if len(batch) >= b.batchSize {
+					flush()
+				}
+			case <-ticker.C:
+				flush()
+			case <-b.stop:
+				flush()
+				return
+			}
+		}
+	}()
+}
+
+// Submit adds an event to the queue or returns ErrQueueFull.
+func (b *Batcher) Submit(ctx context.Context, evt model.Event) error {
+	now := time.Now()
+	evt.EnsureTimestamps(now)
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case b.queue <- evt:
+		return nil
+	default:
+		return ErrQueueFull
+	}
+}
+
+// Close stops the batcher and waits for pending flushes.
+func (b *Batcher) Close() {
+	close(b.stop)
+	b.wg.Wait()
+}
+

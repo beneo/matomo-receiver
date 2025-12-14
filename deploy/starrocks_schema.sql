@@ -1,0 +1,412 @@
+-- ============================================================================
+-- StarRocks Schema for Matomo Receiver
+-- 完全对齐 PHP Matomo 表结构 (matomo_log_* 表)
+-- 仅保留 matomo_ 前缀表，主键对齐 MySQL
+-- ============================================================================
+
+-- ============================================================================
+-- 1. matomo_log_visit - 访问会话表
+-- MySQL PRIMARY KEY: idvisit (AUTO_INCREMENT)
+-- StarRocks PRIMARY KEY: idvisit
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS matomo_log_visit (
+    idvisit BIGINT NOT NULL COMMENT '访问ID (Snowflake生成，对齐MySQL AUTO_INCREMENT)',
+    idsite INT NOT NULL,
+    idvisitor VARBINARY(8) NOT NULL COMMENT 'binary(8) - 访客唯一标识',
+    visit_last_action_time DATETIME NOT NULL,
+    config_id VARBINARY(8) NOT NULL COMMENT 'binary(8) - 浏览器指纹哈希',
+    location_ip VARBINARY(16) NOT NULL COMMENT 'varbinary(16) - IP地址(IPv4:4字节,IPv6:16字节)',
+
+    -- 访客标识
+    profilable TINYINT COMMENT '可分析标记',
+    user_id VARCHAR(200) COMMENT '登录用户ID (uid参数)',
+    visit_first_action_time DATETIME NOT NULL,
+
+    -- 目标/购买
+    visit_goal_buyer TINYINT COMMENT '购买者标记',
+    visit_goal_converted TINYINT COMMENT '目标转化标记',
+
+    -- 访客历史
+    visitor_returning TINYINT COMMENT '回访标记',
+    visitor_seconds_since_first INT COMMENT '距首次访问秒数',
+    visitor_seconds_since_order INT COMMENT '距上次订单秒数',
+    visitor_count_visits INT NOT NULL COMMENT '访问次数',
+
+    -- Entry/Exit actions
+    visit_entry_idaction_name BIGINT COMMENT '入口页面标题的idaction',
+    visit_entry_idaction_url BIGINT COMMENT '入口页面URL的idaction',
+    visit_exit_idaction_name BIGINT COMMENT '退出页面标题的idaction',
+    visit_exit_idaction_url BIGINT COMMENT '退出页面URL的idaction',
+
+    -- 访问统计
+    visit_total_actions INT COMMENT '动作总数',
+    visit_total_interactions INT COMMENT '交互总数',
+    visit_total_searches SMALLINT COMMENT '搜索总数',
+
+    -- 来源 (Referer)
+    referer_keyword VARCHAR(255) COMMENT '搜索关键词',
+    referer_name VARCHAR(255) COMMENT '来源名称',
+    referer_type TINYINT COMMENT '1=直接,2=搜索引擎,3=网站,6=社交,7=广告',
+    referer_url VARCHAR(1500) COMMENT '来源URL',
+
+    -- 浏览器/语言
+    location_browser_lang VARCHAR(20) COMMENT '浏览器语言',
+    config_browser_engine VARCHAR(10) COMMENT '浏览器引擎',
+    config_browser_name VARCHAR(40) COMMENT '浏览器名称',
+    config_browser_version VARCHAR(20) COMMENT '浏览器版本',
+
+    -- 客户端类型
+    config_client_type TINYINT COMMENT '客户端类型',
+
+    -- 设备信息
+    config_device_brand VARCHAR(100) COMMENT '设备品牌',
+    config_device_model VARCHAR(100) COMMENT '设备型号',
+    config_device_type TINYINT COMMENT '0=桌面,1=手机,2=平板',
+
+    -- 操作系统
+    config_os CHAR(3) COMMENT 'OS短码',
+    config_os_version VARCHAR(100) COMMENT 'OS版本',
+
+    -- 事件/时间
+    visit_total_events INT COMMENT '事件总数',
+    visitor_localtime VARCHAR(8) COMMENT '访客本地时间 (HH:MM:SS)',
+    visitor_seconds_since_last INT COMMENT '距上次访问秒数',
+
+    -- 分辨率/插件
+    config_resolution VARCHAR(18) COMMENT '屏幕分辨率',
+    config_cookie TINYINT COMMENT 'Cookie支持',
+    config_flash TINYINT COMMENT 'Flash支持',
+    config_java TINYINT COMMENT 'Java支持',
+    config_pdf TINYINT COMMENT 'PDF支持',
+    config_quicktime TINYINT COMMENT 'QuickTime支持',
+    config_realplayer TINYINT COMMENT 'RealPlayer支持',
+    config_silverlight TINYINT COMMENT 'Silverlight支持',
+    config_windowsmedia TINYINT COMMENT 'WindowsMedia支持',
+
+    -- AI
+    ai_agent_name VARCHAR(40) COMMENT 'AI代理名称',
+
+    -- 访问时长
+    visit_total_time INT NOT NULL COMMENT '访问总时长(秒)',
+
+    -- 地理位置
+    location_city VARCHAR(255) COMMENT '城市',
+    location_country CHAR(3) COMMENT '国家代码',
+    location_latitude DECIMAL(9,6) COMMENT '纬度',
+    location_longitude DECIMAL(9,6) COMMENT '经度',
+    location_region CHAR(3) COMMENT '地区代码',
+
+    -- 最后动作
+    last_idlink_va BIGINT COMMENT '最后动作链接ID',
+
+    -- 自定义维度
+    custom_dimension_1 VARCHAR(255),
+    custom_dimension_2 VARCHAR(255),
+    custom_dimension_3 VARCHAR(255),
+    custom_dimension_4 VARCHAR(255),
+    custom_dimension_5 VARCHAR(255)
+)
+PRIMARY KEY(idvisit)
+DISTRIBUTED BY HASH(idvisit) BUCKETS 10
+PROPERTIES(
+    "replication_num" = "1",
+    "enable_persistent_index" = "true"
+);
+
+-- ============================================================================
+-- 2. matomo_log_action - 动作字典表
+-- MySQL PRIMARY KEY: idaction (AUTO_INCREMENT)
+-- StarRocks PRIMARY KEY: idaction
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS matomo_log_action (
+    idaction BIGINT NOT NULL COMMENT '动作ID (Snowflake生成，对齐MySQL AUTO_INCREMENT)',
+    name VARCHAR(4096) COMMENT '动作名称/URL',
+    hash INT NOT NULL COMMENT 'name的hash值 (CRC32对齐PHP)',
+    type TINYINT COMMENT '1=URL,4=页面标题,10=事件类别,11=事件动作,12=事件名称',
+    url_prefix TINYINT COMMENT 'URL前缀类型：0=http://,1=https://'
+)
+PRIMARY KEY(idaction)
+DISTRIBUTED BY HASH(idaction) BUCKETS 10
+PROPERTIES(
+    "replication_num" = "1",
+    "enable_persistent_index" = "true"
+);
+
+-- ============================================================================
+-- 3. matomo_log_link_visit_action - 访问动作关联表
+-- MySQL PRIMARY KEY: idlink_va (AUTO_INCREMENT)
+-- StarRocks PRIMARY KEY: idlink_va
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS matomo_log_link_visit_action (
+    idlink_va BIGINT NOT NULL COMMENT '动作链接ID (Snowflake生成)',
+    idsite INT NOT NULL,
+    idvisitor VARBINARY(8) NOT NULL COMMENT 'binary(8) - 访客ID',
+    idvisit BIGINT NOT NULL,
+
+    -- 动作引用
+    idaction_url_ref BIGINT COMMENT '来源页面URL的idaction',
+    idaction_name_ref BIGINT COMMENT '来源页面标题的idaction',
+    custom_float DOUBLE COMMENT '事件值 (e_v)',
+
+    -- 位置
+    pageview_position INT COMMENT '此次访问中的第几次页面浏览',
+
+    -- 时间
+    server_time DATETIME NOT NULL,
+
+    -- Pageview ID
+    idpageview CHAR(6) COMMENT '页面浏览唯一标识 (pv_id)',
+
+    -- 动作
+    idaction_name BIGINT COMMENT '页面标题的idaction',
+    idaction_url BIGINT COMMENT '当前页面URL的idaction',
+
+    -- 站内搜索
+    search_cat VARCHAR(200) COMMENT '搜索分类',
+    search_count INT COMMENT '搜索结果数量',
+
+    -- 停留时间
+    time_spent_ref_action INT COMMENT '在前一页面停留时间(秒)',
+
+    -- 产品追踪
+    idaction_product_cat BIGINT COMMENT '产品分类',
+    idaction_product_cat2 BIGINT COMMENT '产品分类2',
+    idaction_product_cat3 BIGINT COMMENT '产品分类3',
+    idaction_product_cat4 BIGINT COMMENT '产品分类4',
+    idaction_product_cat5 BIGINT COMMENT '产品分类5',
+    idaction_product_name BIGINT COMMENT '产品名称',
+    product_price DOUBLE COMMENT '产品价格',
+    idaction_product_sku BIGINT COMMENT '产品SKU',
+
+    -- 事件追踪
+    idaction_event_action BIGINT COMMENT '事件动作ID',
+    idaction_event_category BIGINT COMMENT '事件类别ID',
+
+    -- 内容追踪
+    idaction_content_interaction BIGINT,
+    idaction_content_name BIGINT,
+    idaction_content_piece BIGINT,
+    idaction_content_target BIGINT,
+
+    -- 性能计时 (来自 pf_* 参数)
+    time_dom_completion INT COMMENT 'DOM完成时间(ms)',
+    time_dom_processing INT COMMENT 'DOM处理时间(ms)',
+    time_network INT COMMENT '网络时间(ms)',
+    time_on_load INT COMMENT 'onLoad时间(ms)',
+    time_server INT COMMENT '服务器响应时间(ms)',
+    time_transfer INT COMMENT '传输时间(ms)',
+
+    -- 停留时间 (通过 Partial Update 回填)
+    time_spent INT COMMENT '停留时间(秒) - 由下一次动作回填',
+
+    -- 自定义维度
+    custom_dimension_1 VARCHAR(255),
+    custom_dimension_2 VARCHAR(255),
+    custom_dimension_3 VARCHAR(255),
+    custom_dimension_4 VARCHAR(255),
+    custom_dimension_5 VARCHAR(255)
+)
+PRIMARY KEY(idlink_va)
+DISTRIBUTED BY HASH(idlink_va) BUCKETS 10
+PROPERTIES(
+    "replication_num" = "1",
+    "enable_persistent_index" = "true"
+);
+
+-- ============================================================================
+-- 4. matomo_log_conversion - 目标转化表
+-- MySQL PRIMARY KEY: (idvisit, idgoal, buster)
+-- MySQL UNIQUE KEY: (idsite, idorder) -> 由 matomo_log_conversion_order 表保证
+-- StarRocks PRIMARY KEY: (idvisit, idgoal, buster)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS matomo_log_conversion (
+    idvisit BIGINT NOT NULL,
+    idgoal INT NOT NULL COMMENT '目标ID (0=订单,-1=购物车)',
+    buster INT NOT NULL COMMENT '同一目标多次转化的序号',
+
+    -- 非主键字段
+    idsite INT NOT NULL,
+    idvisitor VARBINARY(8) NOT NULL COMMENT 'binary(8) - 访客ID',
+    server_time DATETIME NOT NULL,
+
+    -- 动作关联
+    idaction_url BIGINT COMMENT '转化发生时的URL action ID',
+    idlink_va BIGINT COMMENT '关联的log_link_visit_action ID',
+
+    -- 电商
+    idorder VARCHAR(100) COMMENT '订单ID',
+    items SMALLINT COMMENT '商品数量',
+    url VARCHAR(4096) NOT NULL COMMENT '转化URL',
+    revenue FLOAT COMMENT '收入',
+    revenue_shipping DOUBLE COMMENT '运费',
+    revenue_subtotal DOUBLE COMMENT '小计',
+    revenue_tax DOUBLE COMMENT '税费',
+    revenue_discount DOUBLE COMMENT '折扣',
+
+    -- 归因
+    pageviews_before SMALLINT COMMENT '转化前浏览的页面数',
+
+    -- 访客历史
+    visitor_returning TINYINT COMMENT '回访标记',
+    visitor_seconds_since_first INT COMMENT '距首次访问秒数',
+    visitor_seconds_since_order INT COMMENT '距上次订单秒数',
+    visitor_count_visits INT NOT NULL COMMENT '访问次数',
+
+    -- 来源
+    referer_keyword VARCHAR(255) COMMENT '搜索关键词',
+    referer_name VARCHAR(255) COMMENT '来源名称',
+    referer_type TINYINT COMMENT '来源类型',
+
+    -- 设备信息
+    config_browser_name VARCHAR(40) COMMENT '浏览器名称',
+    config_client_type TINYINT COMMENT '客户端类型',
+    config_device_brand VARCHAR(100) COMMENT '设备品牌',
+    config_device_model VARCHAR(100) COMMENT '设备型号',
+    config_device_type TINYINT COMMENT '设备类型',
+
+    -- 地理位置
+    location_city VARCHAR(255) COMMENT '城市',
+    location_country CHAR(3) COMMENT '国家代码',
+    location_latitude DECIMAL(9,6) COMMENT '纬度',
+    location_longitude DECIMAL(9,6) COMMENT '经度',
+    location_region CHAR(3) COMMENT '地区代码',
+
+    -- 自定义维度
+    custom_dimension_1 VARCHAR(255),
+    custom_dimension_2 VARCHAR(255),
+    custom_dimension_3 VARCHAR(255),
+    custom_dimension_4 VARCHAR(255),
+    custom_dimension_5 VARCHAR(255)
+)
+PRIMARY KEY(idvisit, idgoal, buster)
+DISTRIBUTED BY HASH(idvisit) BUCKETS 10
+PROPERTIES(
+    "replication_num" = "1",
+    "enable_persistent_index" = "true"
+);
+
+-- ============================================================================
+-- 4b. matomo_log_conversion_order - 订单唯一性表
+-- 用于实现 MySQL `unique(idsite, idorder)` 约束
+-- 结构与 matomo_log_conversion 一致，主键为 (idsite, idorder)
+-- 同一订单重复写入 → UPSERT 自动保留最新
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS matomo_log_conversion_order (
+    idsite INT NOT NULL,
+    idorder VARCHAR(100) NOT NULL COMMENT '订单ID（站点内唯一）',
+
+    -- 与 matomo_log_conversion 一致的主键字段
+    idvisit BIGINT NOT NULL,
+    idgoal INT NOT NULL COMMENT '目标ID (0=订单,-1=购物车)',
+    buster INT NOT NULL COMMENT '同一目标多次转化的序号',
+
+    -- 与 matomo_log_conversion 一致的字段
+    idvisitor VARBINARY(8) NOT NULL COMMENT 'binary(8) - 访客ID',
+    server_time DATETIME NOT NULL,
+
+    -- 动作关联
+    idaction_url BIGINT COMMENT '转化发生时的URL action ID',
+    idlink_va BIGINT COMMENT '关联的log_link_visit_action ID',
+
+    -- 电商
+    items SMALLINT COMMENT '商品数量',
+    url VARCHAR(4096) NOT NULL COMMENT '转化URL',
+    revenue FLOAT COMMENT '收入',
+    revenue_shipping DOUBLE COMMENT '运费',
+    revenue_subtotal DOUBLE COMMENT '小计',
+    revenue_tax DOUBLE COMMENT '税费',
+    revenue_discount DOUBLE COMMENT '折扣',
+
+    -- 归因
+    pageviews_before SMALLINT COMMENT '转化前浏览的页面数',
+
+    -- 访客历史
+    visitor_returning TINYINT COMMENT '回访标记',
+    visitor_seconds_since_first INT COMMENT '距首次访问秒数',
+    visitor_seconds_since_order INT COMMENT '距上次订单秒数',
+    visitor_count_visits INT NOT NULL COMMENT '访问次数',
+
+    -- 来源
+    referer_keyword VARCHAR(255) COMMENT '搜索关键词',
+    referer_name VARCHAR(255) COMMENT '来源名称',
+    referer_type TINYINT COMMENT '来源类型',
+
+    -- 设备信息
+    config_browser_name VARCHAR(40) COMMENT '浏览器名称',
+    config_client_type TINYINT COMMENT '客户端类型',
+    config_device_brand VARCHAR(100) COMMENT '设备品牌',
+    config_device_model VARCHAR(100) COMMENT '设备型号',
+    config_device_type TINYINT COMMENT '设备类型',
+
+    -- 地理位置
+    location_city VARCHAR(255) COMMENT '城市',
+    location_country CHAR(3) COMMENT '国家代码',
+    location_latitude DECIMAL(9,6) COMMENT '纬度',
+    location_longitude DECIMAL(9,6) COMMENT '经度',
+    location_region CHAR(3) COMMENT '地区代码',
+
+    -- 自定义维度
+    custom_dimension_1 VARCHAR(255),
+    custom_dimension_2 VARCHAR(255),
+    custom_dimension_3 VARCHAR(255),
+    custom_dimension_4 VARCHAR(255),
+    custom_dimension_5 VARCHAR(255)
+)
+PRIMARY KEY(idsite, idorder)
+DISTRIBUTED BY HASH(idsite) BUCKETS 10
+PROPERTIES(
+    "replication_num" = "1",
+    "enable_persistent_index" = "true"
+);
+
+-- ============================================================================
+-- 5. matomo_log_conversion_item - 电商购物车项表
+-- MySQL PRIMARY KEY: (idvisit, idorder, idaction_sku)
+-- StarRocks PRIMARY KEY: (idvisit, idorder, idaction_sku)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS matomo_log_conversion_item (
+    idvisit BIGINT NOT NULL,
+    idorder VARCHAR(100) NOT NULL COMMENT '订单ID',
+    idaction_sku BIGINT NOT NULL COMMENT '商品SKU',
+
+    -- 非主键字段
+    idsite INT NOT NULL,
+    idvisitor VARBINARY(8) NOT NULL COMMENT 'binary(8) - 访客ID',
+    server_time DATETIME NOT NULL,
+
+    -- 商品信息 (idaction 引用)
+    idaction_name BIGINT NOT NULL COMMENT '商品名称',
+    idaction_category BIGINT NOT NULL COMMENT '商品分类',
+    idaction_category2 BIGINT NOT NULL COMMENT '商品分类2',
+    idaction_category3 BIGINT NOT NULL COMMENT '商品分类3',
+    idaction_category4 BIGINT NOT NULL COMMENT '商品分类4',
+    idaction_category5 BIGINT NOT NULL COMMENT '商品分类5',
+
+    price DOUBLE NOT NULL COMMENT '商品价格',
+    quantity INT NOT NULL COMMENT '数量',
+    deleted TINYINT NOT NULL COMMENT '删除标记'
+)
+PRIMARY KEY(idvisit, idorder, idaction_sku)
+DISTRIBUTED BY HASH(idvisit) BUCKETS 10
+PROPERTIES(
+    "replication_num" = "1",
+    "enable_persistent_index" = "true"
+);
+
+-- ============================================================================
+-- 6. matomo_tracking_failure - 追踪失败记录表
+-- MySQL PRIMARY KEY: (idsite, idfailure)
+-- StarRocks PRIMARY KEY: (idsite, idfailure)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS matomo_tracking_failure (
+    idsite BIGINT NOT NULL,
+    idfailure SMALLINT NOT NULL,
+    date_first_occurred DATETIME NOT NULL,
+    request_url VARCHAR(65535) NOT NULL COMMENT 'MEDIUMTEXT -> VARCHAR(65535)'
+)
+PRIMARY KEY(idsite, idfailure)
+DISTRIBUTED BY HASH(idsite) BUCKETS 10
+PROPERTIES(
+    "replication_num" = "1",
+    "enable_persistent_index" = "true"
+);
