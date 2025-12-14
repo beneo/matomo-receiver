@@ -10,7 +10,7 @@
   - `visitor_seconds_since_first/order/last`: 依赖 VisitorProfile；缺历史则 NULL。
   - `visit_total_interactions`, `visit_total_searches`: interactions 未实现累加；search 仅 search 事件时增加。
   - `config_browser_name/version`, `config_os/version`, `config_device_type/brand/model`, `config_client_type`, `config_browser_engine`: 需启用 UA 解析，否则 NULL。
-  - `visitor_localtime`: 需 h/m/s 参数；新访时未写入 multitable。
+  - `visitor_localtime`: 需 h/m/s 参数，TIME 类型 (HH:MM:SS)。
   - `custom_dimension_1-5`: multitable 新访未写，sink_adapter 已写。
   - `last_idlink_va`: multitable 写当前批次内的 last_idlink_va；可能滞后一条。
   - `ai_agent_name`: 未填充。
@@ -91,7 +91,7 @@ StarRocks PRIMARY KEY 表只能有一个主键，无法同时支持两个唯一�
 | `visit_exit_idaction_url` | INT | INT | ✅ | ⚠️ | sink_adapter写，multitable待同步 |
 | `visit_exit_idaction_name` | INT | INT | ✅ | ⚠️ | sink_adapter写，multitable待同步 |
 | `visit_total_interactions` | INT | INT | ✅ | ❌ | Go未累加 |
-| `visitor_localtime` | VARCHAR(8) | VARCHAR(8) | ✅ | ⚠️ | 新访时未写multitable |
+| `visitor_localtime` | VARCHAR(8) | VARCHAR(8) | ✅ | ✅ | HH:MM:SS 格式 |
 | `custom_dimension_1-5` | VARCHAR(255) | VARCHAR(255) | ✅ | ⚠️ | 新访时未写multitable |
 | `last_idlink_va` | BIGINT | BIGINT | ✅ | ⚠️ | multitable可能滞后一条 |
 | `ai_agent_name` | VARCHAR(40) | VARCHAR(40) | ✅ | ❌ | Go未填充 |

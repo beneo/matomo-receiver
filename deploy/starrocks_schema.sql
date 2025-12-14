@@ -411,3 +411,49 @@ PROPERTIES(
     "replication_num" = "1",
     "enable_persistent_index" = "true"
 );
+
+-- ============================================================================
+-- 7. 索引 (BITMAP - 仅低基数列)
+-- 说明：
+--   - StarRocks PRIMARY KEY 表主键列自带排序索引，无需额外创建
+--   - BITMAP 索引仅适合低基数列 (idsite, type, referer_type 等)
+--   - 高基数列 (idvisitor, hash) 不适合 BITMAP，可用 Bloom Filter
+--   - StarRocks BITMAP 不支持复合索引，需分别创建单列索引
+--   - StarRocks 不支持 IF NOT EXISTS，重复创建会报错，需先检查
+-- ============================================================================
+
+-- matomo_log_visit
+CREATE INDEX idx_log_visit_idsite ON matomo_log_visit (idsite) USING BITMAP;
+CREATE INDEX idx_log_visit_returning ON matomo_log_visit (visitor_returning) USING BITMAP;
+CREATE INDEX idx_log_visit_referer_type ON matomo_log_visit (referer_type) USING BITMAP;
+CREATE INDEX idx_log_visit_device_type ON matomo_log_visit (config_device_type) USING BITMAP;
+
+-- matomo_log_action
+CREATE INDEX idx_log_action_type ON matomo_log_action (type) USING BITMAP;
+
+-- matomo_log_link_visit_action
+CREATE INDEX idx_log_link_idsite ON matomo_log_link_visit_action (idsite) USING BITMAP;
+
+-- matomo_log_conversion
+CREATE INDEX idx_log_conversion_idsite ON matomo_log_conversion (idsite) USING BITMAP;
+CREATE INDEX idx_log_conversion_idgoal ON matomo_log_conversion (idgoal) USING BITMAP;
+
+-- matomo_log_conversion_unique
+CREATE INDEX idx_log_conversion_unique_idsite ON matomo_log_conversion_unique (idsite) USING BITMAP;
+
+-- matomo_log_conversion_item
+CREATE INDEX idx_log_item_idsite ON matomo_log_conversion_item (idsite) USING BITMAP;
+
+-- ============================================================================
+-- 8. Bloom Filter (高基数列精确匹配)
+-- 说明：
+--   - Bloom Filter 适合高基数列的等值查询 (WHERE idvisitor = X)
+--   - 可快速判断某值"一定不存在"，减少磁盘扫描
+--   - 与 BITMAP 互补：BITMAP 用于低基数，Bloom Filter 用于高基数
+-- ============================================================================
+
+-- idvisitor: 8字节访客唯一标识，高基数，常用于按访客查询历史访问
+ALTER TABLE matomo_log_visit SET ("bloom_filter_columns" = "idvisitor");
+
+-- idvisitor 在 log_link_visit_action 也常用于 JOIN
+ALTER TABLE matomo_log_link_visit_action SET ("bloom_filter_columns" = "idvisitor");

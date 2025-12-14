@@ -74,8 +74,11 @@ func TestIntegration100Requests(t *testing.T) {
 	cleanupRedis(t, redisClient, testSiteID)
 
 	// 4. 创建处理器
-	srv := setupTestServer(t, cacheClient, db)
+	srv, batcher := setupTestServer(t, cacheClient, db)
 	defer srv.Close()
+	// Close batcher BEFORE Redis (defer executes in LIFO order)
+	// This ensures flush() completes while Redis is still alive
+	defer batcher.Close()
 
 	// 5. 生成并发送 100 条请求
 	t.Log("Generating and sending 100 requests...")
@@ -371,7 +374,7 @@ func (g *requestGenerator) randomPvID() string {
 }
 
 // setupTestServer 创建测试服务器 - ALL FEATURES ENABLED
-func setupTestServer(t *testing.T, cacheClient *cache.RedisClient, db *sql.DB) *httptest.Server {
+func setupTestServer(t *testing.T, cacheClient *cache.RedisClient, db *sql.DB) (*httptest.Server, *ingest.Batcher) {
 	t.Log("🏗️  Setting up full-featured tracker (ALL features enabled)...")
 
 	// 创建 action cache
@@ -550,15 +553,10 @@ func setupTestServer(t *testing.T, cacheClient *cache.RedisClient, db *sql.DB) *
 		}
 	})
 
-	// 存储 batcher 到 server 上下文以便后续关闭
 	srv := httptest.NewServer(handler)
 
-	// 使用闭包保存对 batcher 的引用，确保测试结束时关闭
-	t.Cleanup(func() {
-		batcher.Close()
-	})
-
-	return srv
+	// Return batcher so caller can close it before Redis
+	return srv, batcher
 }
 
 // convertToModelEvents 转换事件类型
@@ -573,12 +571,18 @@ func convertToModelEvents(events []interface{}) []model.Event {
 }
 
 func cleanupTestData(t *testing.T, db *sql.DB, siteID int64) {
-	tables := []string{"matomo_log_visit", "matomo_log_link_visit_action", "matomo_log_action", "matomo_log_conversion", "matomo_log_conversion_unique", "matomo_log_conversion_item"}
-	for _, table := range tables {
+	// Tables with idsite column
+	tablesWithSite := []string{"matomo_log_visit", "matomo_log_link_visit_action", "matomo_log_conversion", "matomo_log_conversion_unique", "matomo_log_conversion_item"}
+	for _, table := range tablesWithSite {
 		_, err := db.Exec(fmt.Sprintf("DELETE FROM %s WHERE idsite = %d", table, siteID))
 		if err != nil {
 			t.Logf("Warning: cleanup %s failed: %v", table, err)
 		}
+	}
+	// matomo_log_action has no idsite column, truncate it
+	_, err := db.Exec("TRUNCATE TABLE matomo_log_action")
+	if err != nil {
+		t.Logf("Warning: cleanup matomo_log_action failed: %v", err)
 	}
 }
 
