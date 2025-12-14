@@ -441,7 +441,7 @@ func buildDomainVisitRow(evt *domain.Event, state *cache.VisitState) domainVisit
 		UTMContent:          state.UTMContent,
 		UTMTerm:             state.UTMTerm,
 		Resolution:          state.Resolution,
-		LocationIP:          state.ClientIP,
+		LocationIP:          defaultIP(state.ClientIP),
 		LocationBrowserLang: state.BrowserLang,
 		VisitorReturning:    state.VisitorReturning,
 		VisitorCountVisits:  state.VisitorCountVisits,

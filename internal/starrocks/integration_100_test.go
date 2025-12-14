@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -519,11 +520,18 @@ func setupTestServer(t *testing.T, cacheClient *cache.RedisClient, db *sql.DB) *
 			}
 		}
 
+		// Extract IP from RemoteAddr (which is IP:port format from httptest)
+		// Use the same pattern as Hertz's ClientIP()
+		remoteIP := r.RemoteAddr
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			remoteIP = host
+		}
+
 		req := &tracker.RequestMeta{
 			Method:      r.Method,
 			Headers:     headers,
 			QueryParams: queryParams,
-			RemoteIP:    r.RemoteAddr,
+			RemoteIP:    remoteIP,
 			ReceivedAt:  time.Now(),
 		}
 

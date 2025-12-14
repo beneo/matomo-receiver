@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -89,24 +88,18 @@ func (a *TrackerAdapter) writeResponse(c *app.RequestContext, resp *tracker.Resp
 }
 
 // extractClientIP extracts the client IP from the request.
+// Uses Hertz's built-in ClientIP() which handles X-Forwarded-For and X-Real-IP.
+// Returns "0.0.0.0" as default (matching PHP Matomo behavior) to ensure location_ip is never NULL.
 func extractClientIP(c *app.RequestContext) string {
-	// Check X-Forwarded-For header
-	if xff := string(c.Request.Header.Peek("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		if len(parts) > 0 {
-			return strings.TrimSpace(parts[0])
-		}
-	}
-
-	// Check X-Real-IP header
-	if xri := string(c.Request.Header.Peek("X-Real-IP")); xri != "" {
-		return xri
-	}
-
-	// Fall back to connection IP
+	// Hertz ClientIP() already handles:
+	// 1. X-Forwarded-For header (first IP)
+	// 2. X-Real-IP header
+	// 3. RemoteAddr fallback
 	if ip := c.ClientIP(); ip != "" {
 		return ip
 	}
 
-	return ""
+	// PHP Matomo default: "0.0.0.0" when IP cannot be determined
+	// See: core/IP.php:getIpFromHeader() - $default = '0.0.0.0'
+	return "0.0.0.0"
 }

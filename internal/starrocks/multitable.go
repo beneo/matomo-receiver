@@ -874,7 +874,7 @@ func buildVisitRowFromState(state *cache.VisitState) visitRow {
 		RefererURL:          state.RefererURL,
 		RefererKeyword:      state.RefererKeyword,
 		Resolution:          state.Resolution,
-		LocationIP:          state.ClientIP,
+		LocationIP:          defaultIP(state.ClientIP),
 		LocationBrowserLang: state.BrowserLang,
 		VisitorReturning:    state.VisitorReturning,
 		VisitorCountVisits:  state.VisitorCountVisits,
@@ -1321,6 +1321,11 @@ func (m *MultiTableSink) updateLinkTimeSpent(ctx context.Context, updates []link
 	return err
 }
 
-
-
-
+// defaultIP returns "0.0.0.0" if ip is empty, matching PHP Matomo behavior.
+// This ensures location_ip is never NULL in StarRocks (NOT NULL constraint).
+func defaultIP(ip string) string {
+	if ip == "" {
+		return "0.0.0.0"
+	}
+	return ip
+}

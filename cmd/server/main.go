@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -105,6 +107,19 @@ func main() {
 		server.WithMaxRequestBodySize(2<<20),
 		tracer, // 添加 tracer 选项
 	)
+
+	// 配置 Hertz ClientIP 函数以正确处理代理链
+	// 只有当 RemoteAddr 落在 TrustedCIDRs 内时，才信任 X-Forwarded-For / X-Real-IP
+	if trustedCIDRs := parseTrustedCIDRs(cfg.TrustedProxies); len(trustedCIDRs) > 0 {
+		opts := app.ClientIPOptions{
+			RemoteIPHeaders: []string{"X-Forwarded-For", "X-Real-IP"},
+			TrustedCIDRs:    trustedCIDRs,
+		}
+		h.SetClientIPFunc(app.ClientIPWithOption(opts))
+		hlog.Infof("Hertz ClientIP configured with trusted proxies: %s", cfg.TrustedProxies)
+	} else {
+		hlog.Info("No trusted proxies configured, using RemoteAddr directly")
+	}
 
 	h.Use(recovery.Recovery())
 	h.Use(hertztracing.ServerMiddleware(tracerCfg)) // 自动 HTTP tracing
@@ -347,4 +362,26 @@ func loggingMiddleware() app.HandlerFunc {
 		hlog.CtxInfof(ctx, "%s %s status=%d duration=%s rid=%s",
 			string(c.Method()), c.FullPath(), c.Response.StatusCode(), time.Since(start), rid)
 	}
+}
+
+// parseTrustedCIDRs 解析可信代理 CIDR 列表
+// 输入格式: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+func parseTrustedCIDRs(s string) []*net.IPNet {
+	if s == "" {
+		return nil
+	}
+	var cidrs []*net.IPNet
+	for _, cidr := range strings.Split(s, ",") {
+		cidr = strings.TrimSpace(cidr)
+		if cidr == "" {
+			continue
+		}
+		_, ipNet, err := net.ParseCIDR(cidr)
+		if err != nil {
+			hlog.Warnf("invalid trusted proxy CIDR %q: %v", cidr, err)
+			continue
+		}
+		cidrs = append(cidrs, ipNet)
+	}
+	return cidrs
 }
