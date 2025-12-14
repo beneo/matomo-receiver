@@ -402,7 +402,7 @@ func setupTestServer(t *testing.T, cacheClient *cache.RedisClient, db *sql.DB) *
 		"matomo_log_action",
 		"matomo_log_link_visit_action",
 		"matomo_log_conversion",
-		"matomo_log_conversion_order",
+		"matomo_log_conversion_unique",
 		"matomo_log_conversion_item",
 		visitStore,
 		actionCache,
@@ -565,7 +565,7 @@ func convertToModelEvents(events []interface{}) []model.Event {
 }
 
 func cleanupTestData(t *testing.T, db *sql.DB, siteID int64) {
-	tables := []string{"matomo_log_visit", "matomo_log_link_visit_action", "matomo_log_action", "matomo_log_conversion", "matomo_log_conversion_order", "matomo_log_conversion_item"}
+	tables := []string{"matomo_log_visit", "matomo_log_link_visit_action", "matomo_log_action", "matomo_log_conversion", "matomo_log_conversion_unique", "matomo_log_conversion_item"}
 	for _, table := range tables {
 		_, err := db.Exec(fmt.Sprintf("DELETE FROM %s WHERE idsite = %d", table, siteID))
 		if err != nil {

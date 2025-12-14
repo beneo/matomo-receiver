@@ -20,7 +20,7 @@ const (
 	GoalIDOrder = 0
 )
 
-// ConversionWriter handles writing conversion data to log_conversion, log_conversion_order, and log_conversion_item tables.
+// ConversionWriter handles writing conversion data to log_conversion, log_conversion_unique, and log_conversion_item tables.
 type ConversionWriter struct {
 	db                      *sql.DB
 	logConversionTable      string
@@ -546,7 +546,7 @@ func (w *ConversionWriter) insertConversions(ctx context.Context, rows []Convers
 	return err
 }
 
-// insertConversionOrders inserts conversion data into matomo_log_conversion_order table.
+// insertConversionOrders inserts conversion data into matomo_log_conversion_unique table.
 // This table enforces order uniqueness via PRIMARY KEY(idsite, idorder).
 // According to user requirement: all conversions are written (including goals and orders),
 // but only records with non-empty idorder are meaningful (goal conversions have empty idorder).

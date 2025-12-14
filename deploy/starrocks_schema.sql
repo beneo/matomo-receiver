@@ -216,7 +216,7 @@ PROPERTIES(
 -- ============================================================================
 -- 4. matomo_log_conversion - 目标转化表
 -- MySQL PRIMARY KEY: (idvisit, idgoal, buster)
--- MySQL UNIQUE KEY: (idsite, idorder) -> 由 matomo_log_conversion_order 表保证
+-- MySQL UNIQUE KEY: (idsite, idorder) -> 由 matomo_log_conversion_unique 表保证
 -- StarRocks PRIMARY KEY: (idvisit, idgoal, buster)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS matomo_log_conversion (
@@ -286,12 +286,13 @@ PROPERTIES(
 );
 
 -- ============================================================================
--- 4b. matomo_log_conversion_order - 订单唯一性表
+-- 4b. matomo_log_conversion_unique - 订单唯一性表
 -- 用于实现 MySQL `unique(idsite, idorder)` 约束
--- 结构与 matomo_log_conversion 一致，主键为 (idsite, idorder)
+-- 由于 StarRocks PRIMARY KEY 表只能有一个主键，无法同时支持两个唯一约束
+-- 因此采用双写策略：log_conversion (idvisit,idgoal,buster) + log_conversion_unique (idsite,idorder)
 -- 同一订单重复写入 → UPSERT 自动保留最新
 -- ============================================================================
-CREATE TABLE IF NOT EXISTS matomo_log_conversion_order (
+CREATE TABLE IF NOT EXISTS matomo_log_conversion_unique (
     idsite INT NOT NULL,
     idorder VARCHAR(100) NOT NULL COMMENT '订单ID（站点内唯一）',
 

@@ -210,7 +210,7 @@ PHP Matomo 的 `log_conversion` 表有两个唯一约束：
 | 表 | PRIMARY KEY | 用途 |
 |---|------------|------|
 | `log_conversion` | `(idvisit, idgoal, buster)` | 转化去重 |
-| `log_conversion_order` | `(idsite, idorder)` | 订单去重 |
+| `log_conversion_unique` | `(idsite, idorder)` | 订单去重 |
 
 详见 `docs/php-go-tracker-13-schema-mapping.md`。
 

@@ -113,7 +113,7 @@ func Load() Config {
 		LogActionTable:          getEnv("LOG_ACTION_TABLE", "matomo_log_action"),
 		LogLinkTable:            getEnv("LOG_LINK_VISIT_ACTION_TABLE", "matomo_log_link_visit_action"),
 		LogConversionTable:      getEnv("LOG_CONVERSION_TABLE", "matomo_log_conversion"),
-		LogConversionOrderTable: getEnv("LOG_CONVERSION_ORDER_TABLE", "matomo_log_conversion_order"),
+		LogConversionOrderTable: getEnv("LOG_CONVERSION_ORDER_TABLE", "matomo_log_conversion_unique"),
 		LogConversionItemTable:  getEnv("LOG_CONVERSION_ITEM_TABLE", "matomo_log_conversion_item"),
 		BatchSize:              getEnvInt("BATCH_SIZE", 200),
 		BatchInterval:          getEnvDurationMs("BATCH_INTERVAL_MS", 3000),

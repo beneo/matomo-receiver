@@ -31,7 +31,7 @@
 | `matomo_log_conversion` | `(idvisit, idgoal, buster)` | `(idvisit, idgoal, buster)` | 目标转化 |
 | `matomo_log_conversion_item` | `(idvisit, idorder, idaction_sku)` | `(idvisit, idorder, idaction_sku)` | 电商购物车项 |
 | `matomo_tracking_failure` | `(idsite, idfailure)` | `(idsite, idfailure)` | 追踪失败记录 |
-| `matomo_log_conversion_order` | - | `(idsite, idorder)` | 订单唯一性表（双写，ETL去重） |
+| `matomo_log_conversion_unique` | - | `(idsite, idorder)` | 订单唯一性表（双写，ETL去重） |
 
 ### 主键模型
 - StarRocks 采用 **PRIMARY KEY** 表模型，天然支持 UPSERT（同主键重复 INSERT 自动变 UPDATE）。
@@ -50,25 +50,25 @@
 MySQL `matomo_log_conversion` 有 `unique(idsite, idorder)` 约束，但 StarRocks 单表只能有一组键列。
 
 ### 解决方案：双写 + ETL 去重
-1. **双写**：同时写入 `matomo_log_conversion` 和 `matomo_log_conversion_order`，无锁、高吞吐。
+1. **双写**：同时写入 `matomo_log_conversion` 和 `matomo_log_conversion_unique`，无锁、高吞吐。
 2. **ETL 去重**：查询/归档时按 `(idsite, idorder)` + `server_time` 取最新记录。
 
 ### 写入流程（无锁）
 ```
 1. 写入 matomo_log_conversion（PK: idvisit,idgoal,buster → UPSERT）
-2. 写入 matomo_log_conversion_order（PK: idsite,idorder → UPSERT，自动保留最新）
+2. 写入 matomo_log_conversion_unique（PK: idsite,idorder → UPSERT，自动保留最新）
 ```
 
 ### ETL/查询
 ```sql
 -- 订单维度报表：直接查 order 表（每个订单只有一条最新记录）
 SELECT idsite, idorder, revenue, server_time
-FROM matomo_log_conversion_order;
+FROM matomo_log_conversion_unique;
 
 -- 如需关联主表其他维度：
 SELECT c.*
 FROM matomo_log_conversion c
-INNER JOIN matomo_log_conversion_order o
+INNER JOIN matomo_log_conversion_unique o
   ON c.idsite = o.idsite 
   AND c.idorder = o.idorder 
   AND c.idvisit = o.idvisit

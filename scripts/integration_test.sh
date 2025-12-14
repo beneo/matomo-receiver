@@ -28,7 +28,7 @@ TRUNCATE TABLE matomo_log_visit;
 TRUNCATE TABLE matomo_log_action;
 TRUNCATE TABLE matomo_log_link_visit_action;
 TRUNCATE TABLE matomo_log_conversion;
-TRUNCATE TABLE matomo_log_conversion_order;
+TRUNCATE TABLE matomo_log_conversion_unique;
 TRUNCATE TABLE matomo_log_conversion_item;
 EOF
 echo -e "${GREEN}Data cleared${NC}"

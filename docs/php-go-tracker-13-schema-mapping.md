@@ -26,7 +26,7 @@
   - `time_spent_ref_action`: 已写，但需有前一动作才非空。
   - `idaction_product_*`/event/content：仅在参数存在时写；符合 PHP 行为。
 
-## log_conversion / log_conversion_order（双写策略）
+## log_conversion / log_conversion_unique（双写策略）
 
 ### PHP Matomo 约束
 PHP Matomo 的 `log_conversion` 表有两个唯一约束：
@@ -42,11 +42,11 @@ StarRocks PRIMARY KEY 表只能有一个主键，无法同时支持两个唯一�
 | 表 | PRIMARY KEY | 用途 |
 |---|------------|------|
 | `log_conversion` | `(idvisit, idgoal, buster)` | 转化去重（同 PHP） |
-| `log_conversion_order` | `(idsite, idorder)` | 订单去重（替代 PHP UNIQUE KEY） |
+| `log_conversion_unique` | `(idsite, idorder)` | 订单去重（替代 PHP UNIQUE KEY） |
 
 **写入逻辑**（`internal/starrocks/conversion.go`）：
 1. 所有转化写入 `log_conversion`（目标转化 + 电商订单）
-2. 电商订单额外写入 `log_conversion_order`（仅 `idorder` 非空的记录）
+2. 电商订单额外写入 `log_conversion_unique`（仅 `idorder` 非空的记录）
 
 **优势**：
 - 两个约束都能通过 StarRocks PRIMARY KEY 的 UPSERT 机制正确执行
