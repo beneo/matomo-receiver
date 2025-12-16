@@ -29,9 +29,7 @@ RUN apk add --no-cache ca-certificates tzdata
 COPY --from=builder /app/matomo-receiver .
 
 # Copy matomo.js asset
-# Ensure this file exists in your build context (.tmp/matomo/matomo.js)
-# If not, you may need to mount it or download it during build
-COPY --from=builder /app/.tmp/matomo/matomo.js ./matomo.js
+COPY --from=builder /app/assets/matomo.js ./matomo.js
 
 # Environment variables with safe defaults (Secrets should be passed at runtime)
 ENV BIND_ADDR=:8080 \
