@@ -5,16 +5,13 @@ set -e
 IMAGE_NAME="matomo-receiver"
 ALIYUN_REGISTRY="registry.cn-hangzhou.aliyuncs.com/bugu-k12"
 VERSION="bgys_$(date +"%Y_%m_%d_%H_%M_%S")"
-PLATFORM="linux/amd64"
 
 echo "=========================================="
 echo "  Building: $IMAGE_NAME:$VERSION"
-echo "  Platform: $PLATFORM"
 echo "=========================================="
 
-# 使用 buildx 构建并推送 (指定 linux/amd64 架构)
+# 构建并推送 (架构已在 Dockerfile 中指定为 linux/amd64)
 docker buildx build \
-    --platform $PLATFORM \
     -t $ALIYUN_REGISTRY/$IMAGE_NAME:$VERSION \
     -t $ALIYUN_REGISTRY/$IMAGE_NAME:latest \
     --push \

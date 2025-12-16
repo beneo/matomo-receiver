@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# Stage 1: Builder
-FROM golang:1.25 AS builder
+# Stage 1: Builder (固定 linux/amd64 架构)
+FROM --platform=linux/amd64 golang:1.25 AS builder
 
 WORKDIR /app
 
@@ -16,9 +16,8 @@ COPY . .
 # -ldflags="-s -w" strips debug information for smaller binary size
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o matomo-receiver ./cmd/server
 
-# Stage 2: Runtime
-# Use Alpine for small size and availability of basic tools (wget) for healthcheck
-FROM alpine:latest
+# Stage 2: Runtime (固定 linux/amd64 架构)
+FROM --platform=linux/amd64 alpine:latest
 
 WORKDIR /app
 
