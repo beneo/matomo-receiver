@@ -90,6 +90,9 @@ DBIP-*.mmdb
 # -----------------------------------------------------------------------------
 docker-compose.override.yml
 .docker/
+deploy/docker/.env
+deploy/docker/.env.*
+!deploy/docker/.env.example
 
 # -----------------------------------------------------------------------------
 # Matomo Reference (development only)

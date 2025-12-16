@@ -1,0 +1,54 @@
+# =============================================================================
+# Matomo Receiver Docker Compose - Production
+#
+# 部署步骤:
+#   1. cp .env.example .env
+#   2. vim .env  (填写实际配置)
+#   3. docker-compose up -d
+# =============================================================================
+
+version: '3'
+
+services:
+  matomo-receiver:
+    image: registry.cn-hangzhou.aliyuncs.com/bugu-k12/matomo-receiver:latest
+    container_name: matomo-receiver
+    restart: unless-stopped
+
+    ports:
+      - "7378:8080"
+
+    # 从 .env 文件读取环境变量
+    env_file:
+      - .env
+
+    volumes:
+      # 时区同步
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+      # GeoIP 数据库（可选）
+      - ./data:/data:ro
+
+    networks:
+      - my_custom_network
+
+    # 日志配置：保留 7 天
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "7"
+
+    # 资源限制
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 1G
+
+networks:
+  my_custom_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.78.2.0/24
