@@ -7,20 +7,21 @@
 -- ============================================================================
 -- 1. matomo_log_visit - 访问会话表
 -- MySQL PRIMARY KEY: idvisit (AUTO_INCREMENT)
--- StarRocks PRIMARY KEY: idvisit
+-- StarRocks PRIMARY KEY: (idvisit, visit_first_action_time) — 按天分区 + 3 副本
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS matomo_log_visit (
+    -- 主键列必须置于表定义最前（StarRocks 主键表约束）；含分区列 visit_first_action_time
     idvisit BIGINT NOT NULL COMMENT '访问ID (Snowflake生成，对齐MySQL AUTO_INCREMENT)',
+    visit_first_action_time DATETIME NOT NULL COMMENT '会话首个动作时间（分区列，建后不可变）',
     idsite INT NOT NULL,
-    idvisitor VARBINARY(8) NOT NULL COMMENT 'binary(8) - 访客唯一标识',
+    idvisitor VARCHAR(16) NOT NULL COMMENT 'hex(8字节) - 访客唯一标识',
     visit_last_action_time DATETIME NOT NULL,
-    config_id VARBINARY(8) NOT NULL COMMENT 'binary(8) - 浏览器指纹哈希',
-    location_ip VARBINARY(16) NOT NULL COMMENT 'varbinary(16) - IP地址(IPv4:4字节,IPv6:16字节)',
+    config_id VARCHAR(16) NOT NULL COMMENT 'hex(8字节) - 浏览器指纹哈希',
+    location_ip VARCHAR(39) NOT NULL COMMENT 'IP地址文本格式 (IPv4或IPv6)',
 
     -- 访客标识
     profilable TINYINT COMMENT '可分析标记',
     user_id VARCHAR(200) COMMENT '登录用户ID (uid参数)',
-    visit_first_action_time DATETIME NOT NULL,
 
     -- 目标/购买
     visit_goal_buyer TINYINT COMMENT '购买者标记',
@@ -106,10 +107,11 @@ CREATE TABLE IF NOT EXISTS matomo_log_visit (
     custom_dimension_4 VARCHAR(255),
     custom_dimension_5 VARCHAR(255)
 )
-PRIMARY KEY(idvisit)
-DISTRIBUTED BY HASH(idvisit) BUCKETS 10
+PRIMARY KEY(idvisit, visit_first_action_time)
+PARTITION BY date_trunc('day', visit_first_action_time)
+DISTRIBUTED BY HASH(idvisit) BUCKETS 3
 PROPERTIES(
-    "replication_num" = "1",
+    "replication_num" = "3",
     "enable_persistent_index" = "true"
 );
 
@@ -128,19 +130,21 @@ CREATE TABLE IF NOT EXISTS matomo_log_action (
 PRIMARY KEY(idaction)
 DISTRIBUTED BY HASH(idaction) BUCKETS 10
 PROPERTIES(
-    "replication_num" = "1",
+    "replication_num" = "3",
     "enable_persistent_index" = "true"
 );
 
 -- ============================================================================
 -- 3. matomo_log_link_visit_action - 访问动作关联表
 -- MySQL PRIMARY KEY: idlink_va (AUTO_INCREMENT)
--- StarRocks PRIMARY KEY: idlink_va
+-- StarRocks PRIMARY KEY: (idlink_va, server_time) — 按天分区 + 3 副本
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS matomo_log_link_visit_action (
+    -- 主键列置于最前（StarRocks 主键表约束）；含分区列 server_time
     idlink_va BIGINT NOT NULL COMMENT '动作链接ID (Snowflake生成)',
+    server_time DATETIME NOT NULL COMMENT '动作服务器时间（分区列，每 idlink_va 不可变）',
     idsite INT NOT NULL,
-    idvisitor VARBINARY(8) NOT NULL COMMENT 'binary(8) - 访客ID',
+    idvisitor VARCHAR(16) NOT NULL COMMENT 'hex(8字节) - 访客ID',
     idvisit BIGINT NOT NULL,
 
     -- 动作引用
@@ -150,9 +154,6 @@ CREATE TABLE IF NOT EXISTS matomo_log_link_visit_action (
 
     -- 位置
     pageview_position INT COMMENT '此次访问中的第几次页面浏览',
-
-    -- 时间
-    server_time DATETIME NOT NULL,
 
     -- Pageview ID
     idpageview CHAR(6) COMMENT '页面浏览唯一标识 (pv_id)',
@@ -206,10 +207,11 @@ CREATE TABLE IF NOT EXISTS matomo_log_link_visit_action (
     custom_dimension_4 VARCHAR(255),
     custom_dimension_5 VARCHAR(255)
 )
-PRIMARY KEY(idlink_va)
-DISTRIBUTED BY HASH(idlink_va) BUCKETS 10
+PRIMARY KEY(idlink_va, server_time)
+PARTITION BY date_trunc('day', server_time)
+DISTRIBUTED BY HASH(idlink_va) BUCKETS 3
 PROPERTIES(
-    "replication_num" = "1",
+    "replication_num" = "3",
     "enable_persistent_index" = "true"
 );
 
@@ -226,7 +228,7 @@ CREATE TABLE IF NOT EXISTS matomo_log_conversion (
 
     -- 非主键字段
     idsite INT NOT NULL,
-    idvisitor VARBINARY(8) NOT NULL COMMENT 'binary(8) - 访客ID',
+    idvisitor VARCHAR(16) NOT NULL COMMENT 'hex(8字节) - 访客ID',
     server_time DATETIME NOT NULL,
 
     -- 动作关联
@@ -281,7 +283,7 @@ CREATE TABLE IF NOT EXISTS matomo_log_conversion (
 PRIMARY KEY(idvisit, idgoal, buster)
 DISTRIBUTED BY HASH(idvisit) BUCKETS 10
 PROPERTIES(
-    "replication_num" = "1",
+    "replication_num" = "3",
     "enable_persistent_index" = "true"
 );
 
@@ -302,7 +304,7 @@ CREATE TABLE IF NOT EXISTS matomo_log_conversion_unique (
     buster INT NOT NULL COMMENT '同一目标多次转化的序号',
 
     -- 与 matomo_log_conversion 一致的字段
-    idvisitor VARBINARY(8) NOT NULL COMMENT 'binary(8) - 访客ID',
+    idvisitor VARCHAR(16) NOT NULL COMMENT 'hex(8字节) - 访客ID',
     server_time DATETIME NOT NULL,
 
     -- 动作关联
@@ -356,7 +358,7 @@ CREATE TABLE IF NOT EXISTS matomo_log_conversion_unique (
 PRIMARY KEY(idsite, idorder)
 DISTRIBUTED BY HASH(idsite) BUCKETS 10
 PROPERTIES(
-    "replication_num" = "1",
+    "replication_num" = "3",
     "enable_persistent_index" = "true"
 );
 
@@ -372,7 +374,7 @@ CREATE TABLE IF NOT EXISTS matomo_log_conversion_item (
 
     -- 非主键字段
     idsite INT NOT NULL,
-    idvisitor VARBINARY(8) NOT NULL COMMENT 'binary(8) - 访客ID',
+    idvisitor VARCHAR(16) NOT NULL COMMENT 'hex(8字节) - 访客ID',
     server_time DATETIME NOT NULL,
 
     -- 商品信息 (idaction 引用)
@@ -390,7 +392,7 @@ CREATE TABLE IF NOT EXISTS matomo_log_conversion_item (
 PRIMARY KEY(idvisit, idorder, idaction_sku)
 DISTRIBUTED BY HASH(idvisit) BUCKETS 10
 PROPERTIES(
-    "replication_num" = "1",
+    "replication_num" = "3",
     "enable_persistent_index" = "true"
 );
 
@@ -408,7 +410,7 @@ CREATE TABLE IF NOT EXISTS matomo_tracking_failure (
 PRIMARY KEY(idsite, idfailure)
 DISTRIBUTED BY HASH(idsite) BUCKETS 10
 PROPERTIES(
-    "replication_num" = "1",
+    "replication_num" = "3",
     "enable_persistent_index" = "true"
 );
 

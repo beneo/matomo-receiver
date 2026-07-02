@@ -13,6 +13,7 @@ import (
 	"github.com/beneo/matomo-receiver/internal/cache"
 	"github.com/beneo/matomo-receiver/internal/model"
 	"github.com/beneo/matomo-receiver/internal/obs"
+	"github.com/beneo/matomo-receiver/internal/tracker/fingerprint"
 )
 
 // MultiTableSink writes events into Matomo-compatible log_* tables in StarRocks.
@@ -25,6 +26,7 @@ type MultiTableSink struct {
 	visitStore       *cache.VisitStateStore
 	actionCache      *cache.ActionCache
 	conversionWriter *ConversionWriter
+	matomoSalt       string // Global salt for config_id generation
 }
 
 // NewMultiTableSink constructs a multi-table sink using an existing StarRocks client.
@@ -57,6 +59,11 @@ func NewMultiTableSinkWithConversions(
 		sink.conversionWriter = NewConversionWriter(client.db, conversionTable, conversionOrderTable, conversionItemTable, actionCache, visitorProfileStore)
 	}
 	return sink
+}
+
+// SetMatomoSalt sets the global salt for config_id generation.
+func (m *MultiTableSink) SetMatomoSalt(salt string) {
+	m.matomoSalt = salt
 }
 
 // Insert maps events into log_action/log_visit/log_link_visit_action and executes batch inserts.
@@ -124,9 +131,10 @@ func (m *MultiTableSink) Insert(ctx context.Context, events []model.Event) error
 		// 从预获取的 actionMap 中查找 action refs（无 Redis 调用）
 		refs := m.lookupActionRefs(evt, actionMap)
 
-		// Set initial fields on new visit OR if device fields are not yet set
-		// (tracker may create visit without setting device fields)
-		shouldSetInitialFields := isNewVisit || state.ConfigBrowserName == ""
+		// Set initial fields on new visit OR if enrichment fields are not yet set
+		// This handles: device detection, GeoIP, referrer, visitor_localtime
+		// Also regenerate ConfigID if missing (for visits created before this fix)
+		shouldSetInitialFields := isNewVisit || state.ConfigBrowserName == "" || state.ConfigID == "" || state.LocationCountry == ""
 		if shouldSetInitialFields {
 			enriched := &cache.EnrichedFields{
 				// Device detection
@@ -185,6 +193,29 @@ func (m *MultiTableSink) Insert(ctx context.Context, events []model.Event) error
 				}
 			}
 
+			// Generate config_id (browser fingerprint) using PHP Matomo's algorithm
+			plugins := map[string]bool{
+				"fla":    evt.ConfigFlash != nil && *evt.ConfigFlash == 1,
+				"java":   evt.ConfigJava != nil && *evt.ConfigJava == 1,
+				"qt":     evt.ConfigQuickTime != nil && *evt.ConfigQuickTime == 1,
+				"realp":  evt.ConfigRealPlayer != nil && *evt.ConfigRealPlayer == 1,
+				"pdf":    evt.ConfigPDF != nil && *evt.ConfigPDF == 1,
+				"wma":    evt.ConfigWindowsMedia != nil && *evt.ConfigWindowsMedia == 1,
+				"ag":     evt.ConfigSilverlight != nil && *evt.ConfigSilverlight == 1,
+				"cookie": evt.ConfigCookie != nil && *evt.ConfigCookie == 1,
+			}
+			state.ConfigID = fingerprint.GenerateConfigID(
+				evt.ConfigOS,
+				evt.ConfigBrowserName,
+				evt.ConfigBrowserVersion,
+				plugins,
+				evt.ClientIP,
+				evt.AcceptLang,
+				m.matomoSalt,
+				evt.ScreenRes, // fingerprintHash
+				evt.SiteID,    // idSite for per-site fingerprinting
+			)
+
 			m.visitStore.SetInitialFields(
 				state,
 				evt.UserID,
@@ -218,7 +249,8 @@ func (m *MultiTableSink) Insert(ctx context.Context, events []model.Event) error
 		if !isNewVisit {
 			// 保存上一条动作的信息，用于 Partial Update
 			prevIDLinkVA := state.LastIDLinkVA
-			prevActionTime := state.LastActionTime
+			prevLinkServerTime := state.LastLinkServerTime // 上一条 link 行的精确 server_time
+			prevActionTime := state.LastActionTime         // 旧状态回退用
 
 			timeSpent, err = m.visitStore.Update(
 				ctx,
@@ -236,11 +268,8 @@ func (m *MultiTableSink) Insert(ctx context.Context, events []model.Event) error
 
 			// 如果有上一条动作，添加 Partial Update 回写 time_spent
 			// 注意：即使 timeSpent = 0 也需要写入，表示用户没有停留（快速点击）
-			if prevIDLinkVA != nil && timeSpent >= 0 && !prevActionTime.IsZero() {
-				timeSpentUpdates = append(timeSpentUpdates, linkTimeSpentUpdate{
-					IDLinkVA:  *prevIDLinkVA,
-					TimeSpent: timeSpent,
-				})
+			if u, ok := linkTimeSpentUpdateFrom(prevIDLinkVA, prevLinkServerTime, prevActionTime, timeSpent); ok {
+				timeSpentUpdates = append(timeSpentUpdates, u)
 			}
 		} else {
 			// For new visits, just save the initial state
@@ -275,8 +304,10 @@ func (m *MultiTableSink) Insert(ctx context.Context, events []model.Event) error
 		lr := buildLinkRowWithState(evt, refs, state, timeSpent, isPageview, prevURLRef, prevNameRef)
 		linkRows = append(linkRows, lr)
 
-		// Update last action link ID in visit state
+		// Update last action link ID + its exact server_time in visit state.
+		// 两者必须成对更新：回填用 LastLinkServerTime 精确命中分区主键 (idlink_va, server_time)。
 		state.LastIDLinkVA = &lr.LinkID
+		state.LastLinkServerTime = lr.ServerTime
 		// Note: Will be saved to Redis after all conversions are processed
 
 		// Process conversions if conversion writer is configured
@@ -484,8 +515,11 @@ type linkRow struct {
 
 // linkTimeSpentUpdate 用于 Partial Update 更新上一条记录的 time_spent
 type linkTimeSpentUpdate struct {
-	IDLinkVA  int64
-	TimeSpent int
+	IDLinkVA int64
+	// ServerTime 是上一条动作的 server_time（=其存储值）。log_link 按天分区后，
+	// PRIMARY KEY 含 server_time，partial update 必须带上它才能路由到正确的日分区。
+	ServerTime time.Time
+	TimeSpent  int
 }
 
 type actionRefs struct {
@@ -1120,27 +1154,16 @@ func (m *MultiTableSink) insertVisits(ctx context.Context, rows map[int64]visitR
 		// 自定义维度
 		"custom_dimension_1", "custom_dimension_2", "custom_dimension_3", "custom_dimension_4", "custom_dimension_5",
 	}
-	// Build placeholder with UNHEX() for binary columns
-	// Column order: idvisit(0), idsite(1), idvisitor(2), visit_last_action_time(3), config_id(4), location_ip(5)...
-	// Binary columns: idvisitor(2), config_id(4), location_ip(5)
-	placeholderParts := make([]string, len(cols))
-	for i := range cols {
-		if i == 2 || i == 4 || i == 5 { // idvisitor, config_id, location_ip
-			placeholderParts[i] = "UNHEX(?)"
-		} else {
-			placeholderParts[i] = "?"
-		}
-	}
-	valuePlaceholder := "(" + strings.Join(placeholderParts, ",") + ")"
+	// Build placeholder - all VARCHAR columns now, no UNHEX needed
+	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
 	var args []interface{}
 	for _, r := range rows {
 		placeholders = append(placeholders, valuePlaceholder)
-		// For VARBINARY columns, pass hex string and use UNHEX() in SQL
-		// This avoids issues with binary data and interpolateParams=true
-		visitorHex := nilIfEmpty(r.VisitorID)       // 16-char hex string
-		configHex := nilIfEmpty(r.ConfigID)         // Browser fingerprint (MD5-based)
-		locationIPHex := IPToHexOrNil(r.LocationIP) // Convert IP to hex string
+		// For VARCHAR columns, store hex strings directly (not binary)
+		visitorHex := VisitorIDOrNil(r.VisitorID) // 16-char hex string
+		configHex := ConfigIDOrNil(r.ConfigID)   // Browser fingerprint (MD5-based)
+		locationIP := IPToStringOrNil(r.LocationIP) // IP as string
 
 		// profilable: 1 if visitor has cookie, 0 otherwise
 		profilable := 0
@@ -1165,7 +1188,7 @@ func (m *MultiTableSink) insertVisits(ctx context.Context, rows map[int64]visitR
 		}
 
 		args = append(args,
-			r.VisitID, r.SiteID, visitorHex, r.LastActionTime, configHex, locationIPHex,
+			r.VisitID, r.SiteID, visitorHex, r.LastActionTime, configHex, locationIP,
 			// 访客标识
 			profilable, nilIfEmpty(r.UserID), r.FirstActionTime,
 			// 目标/购买
@@ -1244,22 +1267,14 @@ func (m *MultiTableSink) insertLinks(ctx context.Context, rows []linkRow) error 
 		// 自定义维度
 		"custom_dimension_1", "custom_dimension_2", "custom_dimension_3", "custom_dimension_4", "custom_dimension_5",
 	}
-	// Build placeholder with UNHEX() for binary columns (idvisitor at index 2)
-	placeholderParts := make([]string, len(cols))
-	for i := range cols {
-		if i == 2 { // idvisitor
-			placeholderParts[i] = "UNHEX(?)"
-		} else {
-			placeholderParts[i] = "?"
-		}
-	}
-	valuePlaceholder := "(" + strings.Join(placeholderParts, ",") + ")"
+	// Build placeholder - VARCHAR columns, no UNHEX needed
+	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
 	var args []interface{}
 	for _, r := range rows {
 		placeholders = append(placeholders, valuePlaceholder)
-		// For VARBINARY columns, pass hex string and use UNHEX() in SQL
-		visitorHex := nilIfEmpty(r.VisitorID) // 16-char hex string
+		// For VARCHAR columns, store hex strings directly
+		visitorHex := VisitorIDOrNil(r.VisitorID) // 16-char hex string
 
 		// idaction_url_ref defaults to 0 if nil (NOT NULL DEFAULT 0 in PHP)
 		urlRef := int64(0)
@@ -1306,19 +1321,44 @@ func (m *MultiTableSink) updateLinkTimeSpent(ctx context.Context, updates []link
 	if len(updates) == 0 {
 		return nil
 	}
-	// 只需要主键字段 + time_spent
-	cols := []string{"idlink_va", "time_spent"}
-	valuePlaceholder := "(?,?)"
-	var placeholders []string
-	var args []interface{}
-	for _, u := range updates {
-		placeholders = append(placeholders, valuePlaceholder)
-		args = append(args, u.IDLinkVA, u.TimeSpent)
-	}
-	stmt := fmt.Sprintf("INSERT INTO %s (%s) VALUES %s",
-		m.logLinkTable, strings.Join(cols, ","), strings.Join(placeholders, ","))
+	stmt, args := buildLinkTimeSpentUpsert(m.logLinkTable, updates)
 	_, err := m.db.db.ExecContext(ctx, stmt, args...)
 	return err
+}
+
+// buildLinkTimeSpentUpsert 构造 time_spent 回填的 partial-update UPSERT 语句与参数。
+// 必须带上 server_time（分区列）：log_link 按天分区后 PRIMARY KEY 含 server_time，
+// 只有携带它，StarRocks 才能把 partial update 路由到目标行所在的日分区；
+// 否则回填会静默失效或产生重复行。server_time 传上一条动作的存储值即可精确命中主键。
+func buildLinkTimeSpentUpsert(table string, updates []linkTimeSpentUpdate) (string, []interface{}) {
+	cols := []string{"idlink_va", "server_time", "time_spent"}
+	valuePlaceholder := "(?,?,?)"
+	placeholders := make([]string, 0, len(updates))
+	args := make([]interface{}, 0, len(updates)*len(cols))
+	for _, u := range updates {
+		placeholders = append(placeholders, valuePlaceholder)
+		args = append(args, u.IDLinkVA, u.ServerTime, u.TimeSpent)
+	}
+	stmt := fmt.Sprintf("INSERT INTO %s (%s) VALUES %s",
+		table, strings.Join(cols, ","), strings.Join(placeholders, ","))
+	return stmt, args
+}
+
+// linkTimeSpentUpdateFrom 构造上一条动作的 time_spent 回填(带是否发出的标志)。
+// 关键:回填的 server_time 必须等于该 link 行"实际写入的 server_time"(prevLinkServerTime,
+// = evt.EventTime),才能精确命中分区表主键 (idlink_va, server_time) 做原地更新;
+// 绝不能用 LastActionTime——它会被心跳 ping(UpdatePing)和并发同访客请求推后几毫秒,
+// 命中不到主键就会插入 idvisit=0 幻影行。prevLinkServerTime 为零时(部署前持久化、
+// 尚无该字段的旧状态)回退到 lastActionTime,保持旧行为、不引入回归。
+func linkTimeSpentUpdateFrom(prevIDLinkVA *int64, prevLinkServerTime, lastActionTime time.Time, timeSpent int) (linkTimeSpentUpdate, bool) {
+	st := prevLinkServerTime
+	if st.IsZero() {
+		st = lastActionTime
+	}
+	if prevIDLinkVA == nil || timeSpent < 0 || st.IsZero() {
+		return linkTimeSpentUpdate{}, false
+	}
+	return linkTimeSpentUpdate{IDLinkVA: *prevIDLinkVA, ServerTime: st, TimeSpent: timeSpent}, true
 }
 
 // defaultIP returns "0.0.0.0" if ip is empty, matching PHP Matomo behavior.
@@ -1329,3 +1369,7 @@ func defaultIP(ip string) string {
 	}
 	return ip
 }
+
+
+
+

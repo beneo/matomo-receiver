@@ -30,6 +30,19 @@ import (
 	"github.com/beneo/matomo-receiver/internal/tracker"
 )
 
+// Version 通过 -ldflags 在构建时注入
+var Version = "dev"
+
+func init() {
+	// 设置时区为 Asia/Shanghai，确保 time.Now() 和 time.Local 使用北京时间
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		// 如果加载失败，使用固定偏移量 UTC+8
+		loc = time.FixedZone("CST", 8*3600)
+	}
+	time.Local = loc
+}
+
 func main() {
 	cfg := config.Load()
 	setupLogger(cfg.LogLevel)
@@ -94,6 +107,7 @@ func main() {
 		actionCache,
 		visitorProfileStore,
 	)
+	sink.SetMatomoSalt(cfg.MatomoSalt)
 	hlog.Infof("using multi-table mode (log_visit, log_action, log_link_visit_action, log_conversion, log_conversion_unique)")
 
 	batcher := ingest.NewBatcher(sink, cfg.BatchSize, cfg.BatchInterval, cfg.BatchQueue, cfg.FlushTimeout)
@@ -126,9 +140,18 @@ func main() {
 	h.Use(requestid.New())
 	h.Use(loggingMiddleware())
 
-	h.GET("/healthz", func(ctx context.Context, c *app.RequestContext) {
-		c.JSON(200, map[string]string{"status": "ok"})
-	})
+	healthHandler := func(ctx context.Context, c *app.RequestContext) {
+		now := time.Now()
+		c.JSON(200, map[string]interface{}{
+			"status":   "ok",
+			"version":  Version,
+			"time":     now.Format("2006-01-02 15:04:05"),
+			"timezone": now.Location().String(),
+		})
+	}
+	h.GET("/health", healthHandler)
+	// /healthz 别名：兼容 deploy 文档与既有外部监控探针（改名 /health 前的老路径）
+	h.GET("/healthz", healthHandler)
 
 	h.StaticFile("/matomo.js", cfg.MatomoJSPath)
 	h.GET(cfg.MetricsPath, obs.MetricsHandler())

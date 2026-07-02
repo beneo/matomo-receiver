@@ -18,6 +18,13 @@ var (
 	ErrQueueFull = errors.New("ingest queue is full")
 )
 
+const (
+	// flushMaxAttempts 每批写入最多尝试次数（1 次原始 + 2 次重试）。
+	flushMaxAttempts = 3
+	// flushRetryBackoff 重试基础退避（线性：attempt × backoff）。
+	flushRetryBackoff = 250 * time.Millisecond
+)
+
 // Sink is implemented by storage backends.
 type Sink interface {
 	Insert(ctx context.Context, events []model.Event) error
@@ -71,21 +78,35 @@ func (b *Batcher) Start() {
 			if len(batch) == 0 {
 				return
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), b.flushTimeout)
-			defer cancel()
-
 			// 创建 flush span
-			ctx, span := obs.StartSpan(ctx, "batcher.flush",
+			spanCtx, span := obs.StartSpan(context.Background(), "batcher.flush",
 				attribute.Int("batch_size", len(batch)),
 			)
 			defer span.End()
 
+			// 有界重试：瞬时故障（如代理杀空闲连接导致的 "invalid connection"）
+			// 不能整批丢弃——丢批不仅丢事件，还会让后续 time_spent 回填打到
+			// 不存在的 link 行上，产生 idvisit=0 幻影行。每次尝试用独立超时。
 			start := time.Now()
-			err := b.sink.Insert(ctx, batch)
+			var err error
+			for attempt := 1; attempt <= flushMaxAttempts; attempt++ {
+				ctx, cancel := context.WithTimeout(spanCtx, b.flushTimeout)
+				err = b.sink.Insert(ctx, batch)
+				cancel()
+				if err == nil {
+					break
+				}
+				hlog.CtxWarnf(spanCtx, "batch insert attempt %d/%d failed: size=%d err=%v",
+					attempt, flushMaxAttempts, len(batch), err)
+				if attempt < flushMaxAttempts {
+					time.Sleep(time.Duration(attempt) * flushRetryBackoff)
+				}
+			}
 			obs.ObserveBatch(len(batch), err, time.Since(start))
 			if err != nil {
-				obs.RecordError(ctx, err)
-				hlog.CtxErrorf(ctx, "batch insert failed: size=%d err=%v", len(batch), err)
+				obs.RecordError(spanCtx, err)
+				hlog.CtxErrorf(spanCtx, "batch insert failed after %d attempts, dropping: size=%d err=%v",
+					flushMaxAttempts, len(batch), err)
 			}
 			batch = batch[:0]
 		}

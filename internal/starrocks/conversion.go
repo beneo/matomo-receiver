@@ -483,7 +483,7 @@ func (w *ConversionWriter) insertConversions(ctx context.Context, rows []Convers
 
 	// PRIMARY KEY 表自动 UPSERT - 重复请求会自动更新，无需应用层去重
 
-	// Use UNHEX() for idvisitor since it's VARBINARY and interpolateParams doesn't handle raw bytes
+	// idvisitor 是 VARCHAR(16) 十六进制字符串（与 log_visit/log_link 契约一致），直接绑定，不做 UNHEX
 	// PRIMARY KEY: (idvisit, idgoal, buster)
 	cols := []string{
 		"idvisit", "idgoal", "buster",
@@ -499,23 +499,13 @@ func (w *ConversionWriter) insertConversions(ctx context.Context, rows []Convers
 		"custom_dimension_1", "custom_dimension_2", "custom_dimension_3", "custom_dimension_4", "custom_dimension_5",
 	}
 
-	// Build value placeholder with UNHEX() for idvisitor (index 4)
-	// Format: (?,?,?,?,UNHEX(?),?,...)
-	var valueTokens []string
-	for i := range cols {
-		if i == 4 { // idvisitor column (after idvisit, idgoal, buster, idsite)
-			valueTokens = append(valueTokens, "UNHEX(?)")
-		} else {
-			valueTokens = append(valueTokens, "?")
-		}
-	}
-	valuePlaceholder := "(" + strings.Join(valueTokens, ",") + ")"
+	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
 	var args []interface{}
 
 	for _, r := range rows {
 		placeholders = append(placeholders, valuePlaceholder)
-		// Pass hex string for UNHEX() instead of raw binary
+		// idvisitor: 16 字符 hex 字符串直接入 VARCHAR(16)
 		var visitorHex interface{}
 		if r.IDVisitor != "" {
 			visitorHex = r.IDVisitor // Already a hex string
@@ -584,16 +574,8 @@ func (w *ConversionWriter) insertConversionOrders(ctx context.Context, rows []Co
 		"custom_dimension_1", "custom_dimension_2", "custom_dimension_3", "custom_dimension_4", "custom_dimension_5",
 	}
 
-	// Build value placeholder with UNHEX() for idvisitor (index 5)
-	var valueTokens []string
-	for i := range cols {
-		if i == 5 { // idvisitor position (after idsite, idorder, idvisit, idgoal, buster)
-			valueTokens = append(valueTokens, "UNHEX(?)")
-		} else {
-			valueTokens = append(valueTokens, "?")
-		}
-	}
-	valuePlaceholder := "(" + strings.Join(valueTokens, ",") + ")"
+	// idvisitor 为 VARCHAR(16) hex 字符串，直接绑定
+	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
 	var args []interface{}
 
@@ -651,22 +633,14 @@ func (w *ConversionWriter) insertConversionItems(ctx context.Context, rows []Con
 		"price", "quantity", "deleted",
 	}
 
-	// Build value placeholder with UNHEX() for idvisitor (index 1, after idsite)
-	var valueTokens []string
-	for i := range cols {
-		if i == 1 { // idvisitor column
-			valueTokens = append(valueTokens, "UNHEX(?)")
-		} else {
-			valueTokens = append(valueTokens, "?")
-		}
-	}
-	valuePlaceholder := "(" + strings.Join(valueTokens, ",") + ")"
+	// idvisitor 为 VARCHAR(16) hex 字符串，直接绑定
+	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
 	var args []interface{}
 
 	for _, r := range rows {
 		placeholders = append(placeholders, valuePlaceholder)
-		// Pass hex string for UNHEX() instead of raw binary
+		// idvisitor: 16 字符 hex 字符串直接入 VARCHAR(16)
 		var visitorHex interface{}
 		if r.IDVisitor != "" {
 			visitorHex = r.IDVisitor // Already a hex string

@@ -122,6 +122,11 @@ type VisitState struct {
 
 	// Last action link ID (for last_idlink_va in log_visit)
 	LastIDLinkVA *int64 `json:"last_idlink_va,omitempty"`
+
+	// LastLinkServerTime 是上一条 link 行实际写入的 server_time（= evt.EventTime）。
+	// 与 LastIDLinkVA 成对更新，供 time_spent 回填精确命中分区表主键 (idlink_va, server_time)，
+	// 避免用会被 ping/并发推后的 LastActionTime 造成 idvisit=0 幻影行。
+	LastLinkServerTime time.Time `json:"last_link_server_time,omitempty"`
 }
 
 // VisitStateStore manages visit states in Redis.
@@ -138,6 +143,19 @@ func NewVisitStateStore(redisClient *RedisClient, timeout time.Duration, visitor
 	}
 	return &VisitStateStore{
 		redis:              redisClient.Client(),
+		visitTimeout:       timeout,
+		visitorProfileStore: visitorProfileStore,
+	}
+}
+
+// NewVisitStateStoreWithClient creates a visit state store with a raw redis client (for testing).
+// 与 NewActionCacheWithClient 对称，供测试注入 miniredis/redismock。
+func NewVisitStateStoreWithClient(client *redis.Client, timeout time.Duration, visitorProfileStore *VisitorProfileStore) *VisitStateStore {
+	if timeout == 0 {
+		timeout = DefaultVisitTimeout
+	}
+	return &VisitStateStore{
+		redis:              client,
 		visitTimeout:       timeout,
 		visitorProfileStore: visitorProfileStore,
 	}
