@@ -13,6 +13,10 @@ COPY cmd ./cmd
 COPY internal ./internal
 COPY assets ./assets
 
+RUN gzip -c assets/matomo.js > assets/matomo.js.hertz.gz && \
+    touch -r assets/matomo.js assets/matomo.js.hertz.gz && \
+    gzip -t assets/matomo.js.hertz.gz
+
 RUN test -n "${VERSION}" && \
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" \
@@ -30,6 +34,7 @@ WORKDIR /app
 
 COPY --from=builder --chown=receiver:receiver /out/matomo-receiver ./matomo-receiver
 COPY --from=builder --chown=receiver:receiver /src/assets/matomo.js ./matomo.js
+COPY --from=builder --chown=receiver:receiver /src/assets/matomo.js.hertz.gz ./matomo.js.hertz.gz
 COPY --from=builder --chown=receiver:receiver /src/assets/GeoIP2-City.mmdb ./GeoIP2-City.mmdb
 
 ENV TZ=Asia/Shanghai \
