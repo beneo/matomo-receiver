@@ -205,7 +205,7 @@ type ParsedRequest struct {
 	IsPing              bool
 	PageviewID          string
 	HasClientIPOverride bool // True if cip parameter was explicitly provided (requires auth)
-	CustomTime      *time.Time
+	CustomTime          *time.Time
 }
 
 // RequestParser parses and validates tracking parameters.
@@ -254,7 +254,8 @@ type VisitManager interface {
 
 // SiteCache provides cached site configuration.
 type SiteCache interface {
-	// GetSite returns site configuration or error if not found.
+	// GetSite returns nil, nil when the site is known not to exist. Errors mean
+	// the backing fact source is unavailable or unreadable.
 	GetSite(ctx context.Context, siteID int64) (*Site, error)
 
 	// GetGoals returns goals for a site.
@@ -279,20 +280,21 @@ type Site struct {
 
 // Goal represents a conversion goal.
 type Goal struct {
-	IDGoal        int
-	IDSite        int64
-	Name          string
-	Description   string
-	MatchType     string // url, title, event, external_website, file, manually
-	PatternType   string // contains, exact, regex
-	Pattern       string
-	CaseSensitive bool
-	Revenue       float64
-	AllowMultiple bool   // Allow multiple conversions per visit
-	EventCategory string // For event goals
-	EventAction   string // For event goals
-	EventName     string // For event goals (optional)
-	Deleted       bool
+	IDGoal              int
+	IDSite              int64
+	Name                string
+	Description         string
+	MatchType           string // url, title, event, external_website, file, manually
+	PatternType         string // contains, exact, regex
+	Pattern             string
+	CaseSensitive       bool
+	Revenue             float64
+	EventValueAsRevenue bool   // Matomo goal.event_value_as_revenue
+	AllowMultiple       bool   // Allow multiple conversions per visit
+	EventCategory       string // For event goals
+	EventAction         string // For event goals
+	EventName           string // For event goals (optional)
+	Deleted             bool
 }
 
 // CustomDimension represents a custom dimension definition.
@@ -318,6 +320,7 @@ type Authenticator interface {
 // AuthResult contains authentication result.
 type AuthResult struct {
 	IsValid        bool
+	IsSuperUser    bool
 	HasAdminAccess bool
 	HasWriteAccess bool
 	CanSetIPTime   bool // Can override IP/time/visitorID

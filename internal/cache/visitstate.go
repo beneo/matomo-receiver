@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -74,14 +75,14 @@ type VisitState struct {
 	ConfigClientType     int    `json:"config_client_type,omitempty"`     // Client type (0=browser, 1=bot, 2=mobile app)
 
 	// Plugin detection (from request params)
-	ConfigCookie       *int `json:"config_cookie,omitempty"`        // Cookie support
-	ConfigFlash        *int `json:"config_flash,omitempty"`         // Flash support
-	ConfigJava         *int `json:"config_java,omitempty"`          // Java support
-	ConfigPDF          *int `json:"config_pdf,omitempty"`           // PDF support
-	ConfigQuickTime    *int `json:"config_quicktime,omitempty"`     // QuickTime support
-	ConfigRealPlayer   *int `json:"config_realplayer,omitempty"`    // RealPlayer support
-	ConfigSilverlight  *int `json:"config_silverlight,omitempty"`   // Silverlight support
-	ConfigWindowsMedia *int `json:"config_windowsmedia,omitempty"`  // Windows Media support
+	ConfigCookie       *int `json:"config_cookie,omitempty"`       // Cookie support
+	ConfigFlash        *int `json:"config_flash,omitempty"`        // Flash support
+	ConfigJava         *int `json:"config_java,omitempty"`         // Java support
+	ConfigPDF          *int `json:"config_pdf,omitempty"`          // PDF support
+	ConfigQuickTime    *int `json:"config_quicktime,omitempty"`    // QuickTime support
+	ConfigRealPlayer   *int `json:"config_realplayer,omitempty"`   // RealPlayer support
+	ConfigSilverlight  *int `json:"config_silverlight,omitempty"`  // Silverlight support
+	ConfigWindowsMedia *int `json:"config_windowsmedia,omitempty"` // Windows Media support
 
 	// GeoIP (enriched on first action)
 	LocationCountry   string  `json:"location_country,omitempty"`   // Country code
@@ -97,6 +98,17 @@ type VisitState struct {
 	// Goal tracking
 	GoalConverted bool `json:"goal_converted,omitempty"`
 	GoalBuyer     int  `json:"goal_buyer,omitempty"` // 0=no, 1=ordered during this visit
+	// ConvertedGoals records the published conversion count per goal. It is
+	// advanced in the Worker candidate and published only after storage success.
+	ConvertedGoals map[int]int `json:"converted_goals,omitempty"`
+
+	// EcommerceCart is the last published active cart for this visit. The
+	// Worker advances it privately and publishes the absolute replacement only
+	// after all required storage writes succeed.
+	EcommerceCart *EcommerceCartState `json:"ecommerce_cart,omitempty"`
+	// EcommerceCartKnown distinguishes a known empty cart from a cache record
+	// created before cart state was source-backed.
+	EcommerceCartKnown bool `json:"ecommerce_cart_known,omitempty"`
 
 	// Visitor history (for calculating seconds_since_* fields)
 	FirstVisitTime    *time.Time `json:"first_visit_time,omitempty"`    // First visit time ever (for visitor_seconds_since_first)
@@ -123,16 +135,33 @@ type VisitState struct {
 	// Last action link ID (for last_idlink_va in log_visit)
 	LastIDLinkVA *int64 `json:"last_idlink_va,omitempty"`
 
-	// LastLinkServerTime 是上一条 link 行实际写入的 server_time（= evt.EventTime）。
-	// 与 LastIDLinkVA 成对更新，供 time_spent 回填精确命中分区表主键 (idlink_va, server_time)，
-	// 避免用会被 ping/并发推后的 LastActionTime 造成 idvisit=0 幻影行。
-	LastLinkServerTime time.Time `json:"last_link_server_time,omitempty"`
+	// InitialFieldsSet 标记 SetInitialFields 是否已对本 visit 执行过。
+	// 归因字段（UTM / referer / user_id）遵循「首次触点」语义，必须只写一次；
+	// 用本标志位锁存，而不是靠 LocationCountry 之类的富化结果是否为空来判断——
+	// GeoIP 查不到（内网 IP、库无该网段）会让那种条件永远成立，
+	// 导致每个 hit 都重跑 SetInitialFields，把首次归因覆盖成末次归因。
+	InitialFieldsSet bool `json:"initial_fields_set,omitempty"`
+}
+
+// EcommerceCartState contains the active, non-deleted item set for one visit.
+type EcommerceCartState struct {
+	Items map[int64]EcommerceCartItemState `json:"items"`
+}
+
+// EcommerceCartItemState stores the full action identity and values needed to
+// emit a later deleted row even when the SKU is absent from the next request.
+type EcommerceCartItemState struct {
+	IDActionSKU        int64    `json:"idaction_sku"`
+	IDActionName       int64    `json:"idaction_name"`
+	IDActionCategories [5]int64 `json:"idaction_categories"`
+	Price              float64  `json:"price"`
+	Quantity           int      `json:"quantity"`
 }
 
 // VisitStateStore manages visit states in Redis.
 type VisitStateStore struct {
-	redis              *redis.Client
-	visitTimeout       time.Duration
+	redis               *redis.Client
+	visitTimeout        time.Duration
 	visitorProfileStore *VisitorProfileStore
 }
 
@@ -142,8 +171,8 @@ func NewVisitStateStore(redisClient *RedisClient, timeout time.Duration, visitor
 		timeout = DefaultVisitTimeout
 	}
 	return &VisitStateStore{
-		redis:              redisClient.Client(),
-		visitTimeout:       timeout,
+		redis:               redisClient.Client(),
+		visitTimeout:        timeout,
 		visitorProfileStore: visitorProfileStore,
 	}
 }
@@ -155,8 +184,8 @@ func NewVisitStateStoreWithClient(client *redis.Client, timeout time.Duration, v
 		timeout = DefaultVisitTimeout
 	}
 	return &VisitStateStore{
-		redis:              client,
-		visitTimeout:       timeout,
+		redis:               client,
+		visitTimeout:        timeout,
 		visitorProfileStore: visitorProfileStore,
 	}
 }
@@ -240,7 +269,7 @@ func (s *VisitStateStore) createNewVisit(ctx context.Context, siteID int64, visi
 	var profile *VisitorProfile
 	var visitorReturning int
 	if s.visitorProfileStore != nil {
-		profile, err = s.visitorProfileStore.UpdateOnVisitStart(ctx, visitorID, eventTime)
+		profile, err = s.visitorProfileStore.UpdateOnVisitStart(ctx, siteID, visitorID, eventTime)
 		if err != nil {
 			// Log error but continue (visitor history is not critical for basic tracking)
 			// In production, you might want to use a logger here
@@ -254,17 +283,18 @@ func (s *VisitStateStore) createNewVisit(ctx context.Context, siteID int64, visi
 	}
 
 	state := &VisitState{
-		IDVisit:           idVisit,
-		SiteID:            siteID,
-		VisitorID:         visitorID,
-		FirstActionTime:   eventTime,
-		LastActionTime:    eventTime,
-		TotalActions:      1,
-		TotalEvents:       totalEvents,
-		TotalTime:         0,
-		PageviewPosition:  0,
-		VisitorReturning:  visitorReturning,
-		TotalInteractions: 1, // First action is almost always an interaction
+		IDVisit:            idVisit,
+		SiteID:             siteID,
+		VisitorID:          visitorID,
+		FirstActionTime:    eventTime,
+		LastActionTime:     eventTime,
+		TotalActions:       1,
+		TotalEvents:        totalEvents,
+		TotalTime:          0,
+		PageviewPosition:   0,
+		VisitorReturning:   visitorReturning,
+		TotalInteractions:  1, // First action is almost always an interaction
+		EcommerceCartKnown: true,
 	}
 
 	// Populate visitor history fields from profile
@@ -300,9 +330,24 @@ func (s *VisitStateStore) createNewVisit(ctx context.Context, siteID int64, visi
 // It calculates time spent on previous action and increments counters.
 // Returns the time spent on the previous action (for time_spent_ref_action).
 func (s *VisitStateStore) Update(ctx context.Context, state *VisitState, eventTime time.Time, isEvent bool, isPageview bool, isSearch bool, currentURLID, currentNameID *int64) (timeSpent int, err error) {
+	timeSpent = s.UpdateCandidate(state, eventTime, true, isEvent, isPageview, isSearch, currentURLID, currentNameID)
+
+	// Save to Redis
+	if err := s.Save(ctx, state); err != nil {
+		return 0, err
+	}
+
+	return timeSpent, nil
+}
+
+// UpdateCandidate advances Worker-owned visit state without publishing it.
+// Callers can validate and persist all derived rows before making this state
+// visible with VisitBatch.Publish.
+func (s *VisitStateStore) UpdateCandidate(state *VisitState, eventTime time.Time, recordsAction bool, isEvent bool, isPageview bool, isSearch bool, currentURLID, currentNameID *int64) (timeSpent int) {
 	// Calculate time spent on previous action
-	// Note: TotalActions >= 1 means there was at least one previous action
-	if !state.LastActionTime.IsZero() && state.TotalActions >= 1 {
+	// Conversion-only requests also advance visit_last_action_time even though
+	// they do not create log_link_visit_action rows or increment action counters.
+	if !state.LastActionTime.IsZero() {
 		timeSpent = int(eventTime.Sub(state.LastActionTime).Seconds())
 		if timeSpent < 0 {
 			timeSpent = 0
@@ -315,51 +360,47 @@ func (s *VisitStateStore) Update(ctx context.Context, state *VisitState, eventTi
 	// Update total time
 	state.TotalTime += timeSpent
 
-	// Update counters (already incremented TotalActions for new visits)
-	if state.TotalActions > 0 {
-		// This is an update to existing visit, increment
+	// Update counters only when Matomo's Actions processor retained an action.
+	if recordsAction {
 		state.TotalActions++
-	}
-	if isEvent {
-		state.TotalEvents++
-	}
-	if isPageview {
-		state.PageviewPosition++
-	}
-	if isSearch {
-		state.TotalSearches++
-	}
+		if isEvent {
+			state.TotalEvents++
+		}
+		if isPageview {
+			state.PageviewPosition++
+		}
+		if isSearch {
+			state.TotalSearches++
+		}
 
-	// Increment total interactions (non-ping actions)
-	// In Matomo, an interaction is a pageview, event, search, download, or outlink
-	// Pings (heartbeat requests) don't count as interactions
-	if isPageview || isEvent || isSearch {
-		state.TotalInteractions++
+		// Increment total interactions (non-ping actions)
+		// In Matomo, an interaction is a pageview, event, search, download, or outlink
+		// Pings (heartbeat requests) don't count as interactions
+		if isPageview || isEvent || isSearch {
+			state.TotalInteractions++
+		}
 	}
 
 	// Update last action time
 	state.LastActionTime = eventTime
 
-	// Update last action references (for next action's referrer)
-	state.LastActionURLRef = currentURLID
-	state.LastActionNameRef = currentNameID
+	if recordsAction {
+		// Update last action references (for next action's referrer)
+		state.LastActionURLRef = currentURLID
+		state.LastActionNameRef = currentNameID
 
-	// Set entry action on first action
-	if state.TotalActions == 1 {
-		state.EntryActionURL = currentURLID
-		state.EntryActionName = currentNameID
+		// Set entry action on first action
+		if state.TotalActions == 1 {
+			state.EntryActionURL = currentURLID
+			state.EntryActionName = currentNameID
+		}
+
+		// Always update exit action (points to most recent)
+		state.ExitActionURL = currentURLID
+		state.ExitActionName = currentNameID
 	}
 
-	// Always update exit action (points to most recent)
-	state.ExitActionURL = currentURLID
-	state.ExitActionName = currentNameID
-
-	// Save to Redis
-	if err := s.Save(ctx, state); err != nil {
-		return 0, err
-	}
-
-	return timeSpent, nil
+	return timeSpent
 }
 
 // UpdatePing updates only the last action time for ping/heartbeat requests.
@@ -437,15 +478,18 @@ type EnrichedFields struct {
 
 // SetInitialFields sets fields that should only be captured on the first action.
 func (s *VisitStateStore) SetInitialFields(state *VisitState, userID, utmSource, utmMedium, utmCampaign, utmContent, utmTerm, refererURL, resolution, clientIP, browserLang string, enriched *EnrichedFields) {
-	state.UserID = userID
-	state.UTMSource = utmSource
-	state.UTMMedium = utmMedium
-	state.UTMCampaign = utmCampaign
-	state.UTMContent = utmContent
-	state.UTMTerm = utmTerm
-	state.RefererURL = refererURL
-	state.Resolution = resolution
-	state.ClientIP = clientIP
+	// 归因字段用 cmp.Or 取「首个非零值」：新 visit 上 state 侧全为空，行为与直接赋值一致；
+	// 对 Redis 中已存在但尚未锁存的旧 visit 做一次性补齐时，则不会用本次 hit 的空值
+	// 抹掉已经记录的 user_id / UTM / referer。
+	state.UserID = cmp.Or(userID, state.UserID)
+	state.UTMSource = cmp.Or(utmSource, state.UTMSource)
+	state.UTMMedium = cmp.Or(utmMedium, state.UTMMedium)
+	state.UTMCampaign = cmp.Or(utmCampaign, state.UTMCampaign)
+	state.UTMContent = cmp.Or(utmContent, state.UTMContent)
+	state.UTMTerm = cmp.Or(utmTerm, state.UTMTerm)
+	state.RefererURL = cmp.Or(refererURL, state.RefererURL)
+	state.Resolution = cmp.Or(resolution, state.Resolution)
+	state.ClientIP = cmp.Or(clientIP, state.ClientIP)
 
 	// Truncate browser language to match database schema (VARCHAR(20))
 	// Extract primary language from Accept-Language header (e.g., "en-US" from "en-US,en;q=0.9,...")
@@ -502,6 +546,9 @@ func (s *VisitStateStore) SetInitialFields(state *VisitState, userID, utmSource,
 		state.CustomDimension4 = enriched.CustomDimension4
 		state.CustomDimension5 = enriched.CustomDimension5
 	}
+
+	// 锁存：后续 hit 不再重写归因字段。
+	state.InitialFieldsSet = true
 }
 
 // ErrVersionConflict 版本冲突错误，表示乐观锁检查失败

@@ -260,7 +260,7 @@ func TestAuthResult_PermissionLevel(t *testing.T) {
 		},
 		{
 			name:     "super user",
-			result:   AuthResult{IsValid: true, HasAdminAccess: true, CanSetIPTime: true},
+			result:   AuthResult{IsValid: true, IsSuperUser: true, HasAdminAccess: true, CanSetIPTime: true},
 			expected: PermissionSuperUser,
 		},
 	}

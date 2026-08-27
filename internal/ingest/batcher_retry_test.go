@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/beneo/matomo-receiver/internal/model"
+	"github.com/beneo/matomo-receiver/internal/obs"
 )
 
 // flakySink fails the first N Insert calls, then succeeds — simulating the
@@ -17,6 +18,48 @@ type flakySink struct {
 	failFirst int
 	calls     int
 	succeeded [][]model.Event
+}
+
+type preparedRetrySink struct {
+	mu           sync.Mutex
+	prepareCalls int
+	rawCalls     int
+	writeCalls   int
+	failFirst    int
+	succeeded    chan struct{}
+}
+
+type preparedRetryBatch struct {
+	sink *preparedRetrySink
+}
+
+func (s *preparedRetrySink) Insert(context.Context, []model.Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rawCalls++
+	return errors.New("raw Insert must not be retried for a preparing sink")
+}
+
+func (s *preparedRetrySink) Prepare(context.Context, []model.Event) (PreparedBatch, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.prepareCalls++
+	return &preparedRetryBatch{sink: s}, nil
+}
+
+func (b *preparedRetryBatch) Write(context.Context) error {
+	b.sink.mu.Lock()
+	defer b.sink.mu.Unlock()
+	b.sink.writeCalls++
+	if b.sink.writeCalls <= b.sink.failFirst {
+		return errors.New("uncertain stream load result")
+	}
+	select {
+	case <-b.sink.succeeded:
+	default:
+		close(b.sink.succeeded)
+	}
+	return nil
 }
 
 func (s *flakySink) Insert(_ context.Context, events []model.Event) error {
@@ -71,5 +114,79 @@ func TestFlushRetriesTransientFailure(t *testing.T) {
 			t.Fatalf("batch was dropped instead of retried: calls=%d succeeded=%d", calls, len(succeeded))
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestFlushPreparesTranslationOnceBeforeWriteRetries(t *testing.T) {
+	obs.InitMetrics()
+	translationBefore := gatheredCounterWithLabels(t,
+		"matomo_receiver_batch_translation_attempts_total",
+		map[string]string{"result": "success"},
+	)
+	sink := &preparedRetrySink{failFirst: 2, succeeded: make(chan struct{})}
+	b := NewBatcher(sink, 10, 20*time.Millisecond, 100, 500*time.Millisecond)
+	b.Start()
+	defer b.Close()
+
+	if err := b.Submit(context.Background(), model.Event{
+		EventID:   "prepare-once",
+		SiteID:    1,
+		VisitorID: "aabbccddeeff0011",
+		EventTime: time.Now(),
+	}); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+
+	select {
+	case <-sink.succeeded:
+	case <-time.After(2 * time.Second):
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if sink.prepareCalls != 1 || sink.writeCalls != 3 || sink.rawCalls != 0 {
+		t.Fatalf(
+			"prepare/write/raw calls = %d/%d/%d, want 1/3/0",
+			sink.prepareCalls,
+			sink.writeCalls,
+			sink.rawCalls,
+		)
+	}
+	if got := gatheredCounterWithLabels(t,
+		"matomo_receiver_batch_translation_attempts_total",
+		map[string]string{"result": "success"},
+	) - translationBefore; got != 1 {
+		t.Fatalf("successful translation attempt delta = %v, want 1", got)
+	}
+}
+
+func TestFlushDoesNotDropPreparedBatchAfterFiniteAttempts(t *testing.T) {
+	sink := &preparedRetrySink{failFirst: 4, succeeded: make(chan struct{})}
+	b := NewBatcher(sink, 10, 10*time.Millisecond, 100, 100*time.Millisecond)
+	b.retryBackoff = time.Millisecond
+	b.Start()
+	defer b.Close()
+
+	if err := b.Submit(context.Background(), model.Event{
+		EventID:   "retry-past-three",
+		SiteID:    1,
+		VisitorID: "aabbccddeeff0011",
+		EventTime: time.Now(),
+	}); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+
+	select {
+	case <-sink.succeeded:
+	case <-time.After(250 * time.Millisecond):
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if sink.prepareCalls != 1 || sink.writeCalls != 5 || sink.rawCalls != 0 {
+		t.Fatalf(
+			"prepare/write/raw calls = %d/%d/%d, want 1/5/0",
+			sink.prepareCalls,
+			sink.writeCalls,
+			sink.rawCalls,
+		)
 	}
 }

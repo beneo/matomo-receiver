@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -17,14 +18,16 @@ import (
 	apperrors "github.com/beneo/matomo-receiver/internal/errors"
 )
 
+const maxStreamLoadErrorLogBytes = 1 << 20
+
 // StreamLoadClient 使用 StarRocks Stream Load HTTP API 进行高吞吐量数据导入
 //
-// # 最佳实践 (基于 StarRocks 官方文档)
+// # Receiver 写入契约
 //
-// 1. 使用 Merge Commit (v3.4+)：合并多个并发请求，减少事务开销
-// 2. 启用压缩：减少网络带宽 (GZIP, LZ4_FRAME, ZSTD)
-// 3. 设置合理的容错率：max_filter_ratio 控制数据质量
-// 4. 使用 100-continue：避免无效数据传输
+// 1. 每个固定批次和写入类型使用稳定 label
+// 2. strict_mode=true 且 max_filter_ratio=0
+// 3. 普通同步 Stream Load，不使用 Merge Commit 或 2PC
+// 4. 可选 GZIP 压缩，并使用 100-continue
 //
 // # Stream Load vs INSERT
 //
@@ -55,20 +58,14 @@ type StreamLoadConfig struct {
 	Timeout  time.Duration // 请求超时时间 (默认 30s)
 
 	// 性能配置
-	EnableCompression bool   // 启用 GZIP 压缩 (减少 60-80% 带宽)
+	EnableCompression bool    // 启用 GZIP 压缩 (减少 60-80% 带宽)
 	MaxFilterRatio    float64 // 最大容错率 0-1 (默认 0，严格模式)
-	StrictMode        bool   // 严格模式 (默认 true)
-
-	// Merge Commit (StarRocks v3.4+)
-	// 合并多个并发请求到单个事务，显著提升高并发场景性能
-	EnableMergeCommit   bool // 启用 Merge Commit
-	MergeCommitAsync    bool // 异步模式 (true=立即返回，false=等待提交)
-	MergeCommitInterval int  // 合并窗口大小 (毫秒，推荐 5000-60000)
-	MergeCommitParallel int  // 导入并行度 (受 BE 节点数限制)
+	StrictMode        bool    // 严格模式 (默认 true)
 
 	// 重试配置
-	MaxRetries     int // 最大重试次数 (默认 3)
-	RetryBackoffMs int // 重试退避时间 (毫秒，默认 1000)
+	MaxRetries             int  // 最大重试次数 (默认 3)
+	RetryBackoffMs         int  // 重试退避时间 (毫秒，默认 1000)
+	DisableInternalRetries bool // 一次 Load 只发一次 HTTP；由固定批次层统一重试
 }
 
 // StreamLoadResponse Stream Load API 响应
@@ -76,6 +73,7 @@ type StreamLoadResponse struct {
 	TxnID                  int64  `json:"TxnId"`
 	Label                  string `json:"Label"`
 	Status                 string `json:"Status"` // Success, Publish Timeout, Label Already Exists, Fail
+	ExistingJobStatus      string `json:"ExistingJobStatus"`
 	Message                string `json:"Message"`
 	NumberTotalRows        int64  `json:"NumberTotalRows"`
 	NumberLoadedRows       int64  `json:"NumberLoadedRows"`
@@ -153,6 +151,14 @@ func NewStreamLoadClient(cfg StreamLoadConfig) *StreamLoadClient {
 				IdleConnTimeout:     90 * time.Second,
 				DisableCompression:  true, // 我们自己处理压缩
 			},
+			CheckRedirect: func(request *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("stream load redirect limit exceeded")
+				}
+				request.Header = via[0].Header.Clone()
+				request.SetBasicAuth(cfg.User, cfg.Password)
+				return nil
+			},
 		},
 	}
 }
@@ -177,7 +183,11 @@ func (c *StreamLoadClient) Load(ctx context.Context, table string, data []byte, 
 	var lastResp *StreamLoadResponse
 	var lastErr error
 
-	for attempt := 0; attempt <= c.config.MaxRetries; attempt++ {
+	maxRetries := c.config.MaxRetries
+	if c.config.DisableInternalRetries {
+		maxRetries = 0
+	}
+	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
 			// 退避等待
 			select {
@@ -185,7 +195,7 @@ func (c *StreamLoadClient) Load(ctx context.Context, table string, data []byte, 
 				return nil, apperrors.Wrap(ctx.Err(), apperrors.CodeTimeout, "stream load cancelled")
 			case <-time.After(time.Duration(c.config.RetryBackoffMs*attempt) * time.Millisecond):
 			}
-			hlog.CtxWarnf(ctx, "stream load retry attempt %d/%d for table %s", attempt, c.config.MaxRetries, table)
+			hlog.CtxWarnf(ctx, "stream load retry attempt %d/%d for table %s", attempt, maxRetries, table)
 		}
 
 		resp, err := c.doLoad(ctx, table, data, opts...)
@@ -251,6 +261,144 @@ func (c *StreamLoadClient) doLoad(ctx context.Context, table string, data []byte
 	return c.checkResponse(&result)
 }
 
+// fetchRejectedRows reads the bounded StarRocks ErrorURL only after a failed
+// load. It extracts rejected JSON rows for in-memory attribution, but callers
+// must never place the returned row payloads in ordinary logs.
+func (c *StreamLoadClient) fetchRejectedRows(ctx context.Context, errorURL string) ([]json.RawMessage, error) {
+	parsed, err := url.Parse(errorURL)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil {
+		return nil, fmt.Errorf("invalid StarRocks ErrorURL")
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("create ErrorURL request: %w", err)
+	}
+	client := *c.httpClient
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return fmt.Errorf("ErrorURL redirect limit exceeded")
+		}
+		if len(via) > 0 && next.URL.Hostname() != via[0].URL.Hostname() {
+			return fmt.Errorf("ErrorURL redirected to another host")
+		}
+		return nil
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("fetch ErrorURL: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("fetch ErrorURL: HTTP %d", response.StatusCode)
+	}
+	limited := io.LimitReader(response.Body, maxStreamLoadErrorLogBytes+1)
+	body, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, fmt.Errorf("read ErrorURL: %w", err)
+	}
+	if len(body) > maxStreamLoadErrorLogBytes {
+		return nil, fmt.Errorf("ErrorURL exceeds %d bytes", maxStreamLoadErrorLogBytes)
+	}
+	marker := []byte("Row: ")
+	rows := make([]json.RawMessage, 0)
+	for _, line := range bytes.Split(body, []byte{'\n'}) {
+		index := bytes.LastIndex(line, marker)
+		if index < 0 {
+			continue
+		}
+		row, ok := normalizeRejectedRow(line[index+len(marker):])
+		if !ok {
+			continue
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("ErrorURL contains no parseable rejected JSON row")
+	}
+	return rows, nil
+}
+
+// normalizeRejectedRow accepts both ErrorURL forms observed on StarRocks
+// 3.4.5: the original JSON object and the transformed table-order array. The
+// latter uses SQL-style single-quoted strings and uppercase NULL, so it must be
+// normalized before primary-key attribution.
+func normalizeRejectedRow(raw []byte) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if json.Valid(trimmed) {
+		return append(json.RawMessage(nil), trimmed...), true
+	}
+	normalized, err := normalizeStarRocksArrayLiteral(trimmed)
+	if err != nil || !json.Valid(normalized) {
+		return nil, false
+	}
+	return append(json.RawMessage(nil), normalized...), true
+}
+
+func normalizeStarRocksArrayLiteral(raw []byte) ([]byte, error) {
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw)-1] != ']' {
+		return nil, fmt.Errorf("rejected row is not an array")
+	}
+	var result bytes.Buffer
+	result.Grow(len(raw) + 8)
+	inString := false
+	for index := 0; index < len(raw); index++ {
+		current := raw[index]
+		if inString {
+			switch current {
+			case '\'':
+				inString = false
+				result.WriteByte('"')
+			case '\\':
+				if index+1 >= len(raw) {
+					return nil, fmt.Errorf("unterminated rejected-row escape")
+				}
+				index++
+				next := raw[index]
+				switch next {
+				case '\'':
+					result.WriteByte('\'')
+				case '\\', '"', '/', 'b', 'f', 'n', 'r', 't':
+					result.WriteByte('\\')
+					result.WriteByte(next)
+				default:
+					result.WriteString(`\\`)
+					result.WriteByte(next)
+				}
+			case '"':
+				result.WriteString(`\"`)
+			default:
+				if current < 0x20 {
+					_, _ = fmt.Fprintf(&result, `\u%04x`, current)
+				} else {
+					result.WriteByte(current)
+				}
+			}
+			continue
+		}
+
+		if current == '\'' {
+			inString = true
+			result.WriteByte('"')
+			continue
+		}
+		if index+4 <= len(raw) && string(raw[index:index+4]) == "NULL" {
+			beforeBoundary := index == 0 || raw[index-1] == '[' || raw[index-1] == ',' || raw[index-1] == ' ' || raw[index-1] == '\t'
+			afterIndex := index + 4
+			afterBoundary := afterIndex == len(raw) || raw[afterIndex] == ']' || raw[afterIndex] == ',' || raw[afterIndex] == ' ' || raw[afterIndex] == '\t'
+			if beforeBoundary && afterBoundary {
+				result.WriteString("null")
+				index += 3
+				continue
+			}
+		}
+		result.WriteByte(current)
+	}
+	if inString {
+		return nil, fmt.Errorf("unterminated rejected-row string")
+	}
+	return result.Bytes(), nil
+}
+
 // prepareBody 准备请求体，可能进行压缩
 func (c *StreamLoadClient) prepareBody(data []byte) (io.Reader, string, error) {
 	if !c.config.EnableCompression || len(data) < 1024 { // 小于 1KB 不压缩
@@ -287,33 +435,26 @@ func (c *StreamLoadClient) setHeaders(req *http.Request, table, contentEncoding 
 		req.Header.Set("Content-Encoding", contentEncoding)
 	}
 
-	// 容错率
-	if c.config.MaxFilterRatio > 0 {
-		req.Header.Set("max_filter_ratio", strconv.FormatFloat(c.config.MaxFilterRatio, 'f', 2, 64))
-	}
+	// Always send the strict no-filter contract explicitly. Omitting zero makes
+	// the request depend on server/session defaults and hides configuration drift.
+	req.Header.Set("max_filter_ratio", strconv.FormatFloat(c.config.MaxFilterRatio, 'f', -1, 64))
 
 	// 严格模式
 	if c.config.StrictMode {
 		req.Header.Set("strict_mode", "true")
 	}
 
-	// Merge Commit (StarRocks v3.4+)
-	if c.config.EnableMergeCommit {
-		req.Header.Set("enable_merge_commit", "true")
-		if c.config.MergeCommitAsync {
-			req.Header.Set("merge_commit_async", "true")
-		}
-		if c.config.MergeCommitInterval > 0 {
-			req.Header.Set("merge_commit_interval_ms", strconv.Itoa(c.config.MergeCommitInterval))
-		}
-		if c.config.MergeCommitParallel > 0 {
-			req.Header.Set("merge_commit_parallel", strconv.Itoa(c.config.MergeCommitParallel))
-		}
-	}
 }
 
 // checkResponse 检查响应状态
 func (c *StreamLoadClient) checkResponse(result *StreamLoadResponse) (*StreamLoadResponse, error) {
+	if result.NumberFilteredRows > 0 {
+		return result, apperrors.WrapRetryable(
+			fmt.Errorf("stream load unexpectedly filtered %d rows", result.NumberFilteredRows),
+			apperrors.CodeStreamLoad,
+			"stream load violated zero-filter contract",
+		).WithContext("error_url", result.ErrorURL)
+	}
 	switch result.Status {
 	case "Success":
 		return result, nil
@@ -324,9 +465,15 @@ func (c *StreamLoadClient) checkResponse(result *StreamLoadResponse) (*StreamLoa
 		return result, nil
 
 	case "Label Already Exists":
-		// 标签已存在，可能是重试导致，视为成功
-		hlog.Warnf("stream load label already exists: label=%s", result.Label)
-		return result, nil
+		if result.ExistingJobStatus == "FINISHED" {
+			hlog.Warnf("stream load label already finished: label=%s", result.Label)
+			return result, nil
+		}
+		return result, apperrors.WrapRetryable(
+			fmt.Errorf("existing label is not terminal: %s", result.ExistingJobStatus),
+			apperrors.CodeStreamLoad,
+			"stream load label still pending",
+		).WithContext("existing_job_status", result.ExistingJobStatus)
 
 	case "Fail":
 		// 检查是否可重试
@@ -366,7 +513,7 @@ func isRetryableError(message string) bool {
 }
 
 // LoadJSON 导入结构体切片到指定表
-func (c *StreamLoadClient) LoadJSON(ctx context.Context, table string, rows interface{}, opts ...StreamLoadOption) (*StreamLoadResponse, error) {
+func (c *StreamLoadClient) LoadJSON(ctx context.Context, table string, rows any, opts ...StreamLoadOption) (*StreamLoadResponse, error) {
 	data, err := json.Marshal(rows)
 	if err != nil {
 		return nil, apperrors.Wrap(err, apperrors.CodeStreamLoad, "marshal rows failed")

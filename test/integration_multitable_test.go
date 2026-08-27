@@ -1,13 +1,17 @@
+//go:build integration
+
 package test
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/go-redis/redis/v8"
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -21,43 +25,83 @@ type IntegrationTestConfig struct {
 
 // 测试数据库连接
 type TestDB struct {
-	db    *sql.DB
-	redis *redis.Client
+	db     *sql.DB
+	redis  *redis.Client
+	dbName string
 }
 
 func setupTestDB(t *testing.T) *TestDB {
+	t.Helper()
+
+	dsn := os.Getenv("STARROCKS_TEST_DSN")
+	if dsn == "" {
+		t.Skip("STARROCKS_TEST_DSN is required for destructive integration tests")
+	}
+	dsnCfg, err := mysql.ParseDSN(dsn)
+	require.NoError(t, err, "解析 STARROCKS_TEST_DSN 失败")
+	if !strings.HasPrefix(dsnCfg.DBName, "matomo_receiver_test_") {
+		t.Fatalf("STARROCKS_TEST_DSN database must start with matomo_receiver_test_, got %q", dsnCfg.DBName)
+	}
+
+	redisAddr := os.Getenv("REDIS_TEST_ADDR")
+	redisDBText := os.Getenv("REDIS_TEST_DB")
+	if redisAddr == "" || redisDBText == "" {
+		t.Skip("REDIS_TEST_ADDR and a non-zero REDIS_TEST_DB are required")
+	}
+	redisDB, err := strconv.Atoi(redisDBText)
+	require.NoError(t, err, "解析 REDIS_TEST_DB 失败")
+	if redisDB <= 0 {
+		t.Fatalf("REDIS_TEST_DB must be greater than zero, got %d", redisDB)
+	}
+
 	// StarRocks 连接
-	db, err := sql.Open("mysql", "root:@tcp(127.0.0.1:9030)/matomo?interpolateParams=true")
+	db, err := sql.Open("mysql", dsn)
 	require.NoError(t, err, "连接 StarRocks 失败")
 
-	err = db.Ping()
+	err = db.PingContext(t.Context())
 	require.NoError(t, err, "StarRocks ping 失败")
 
 	// Redis 连接
 	rdb := redis.NewClient(&redis.Options{
-		Addr: "localhost:6379",
+		Addr: redisAddr,
+		DB:   redisDB,
 	})
 
-	err = rdb.Ping(context.Background()).Err()
+	err = rdb.Ping(t.Context()).Err()
 	require.NoError(t, err, "Redis ping 失败")
 
 	return &TestDB{
-		db:    db,
-		redis: rdb,
+		db:     db,
+		redis:  rdb,
+		dbName: dsnCfg.DBName,
 	}
 }
 
 func (tdb *TestDB) cleanup(t *testing.T) {
+	t.Helper()
 	// 清空 Redis
-	err := tdb.redis.FlushAll(context.Background()).Err()
+	err := tdb.redis.FlushDB(t.Context()).Err()
 	require.NoError(t, err, "清空 Redis 失败")
 
 	// 清空 StarRocks 表
 	tables := []string{"matomo_log_visit", "matomo_log_action", "matomo_log_link_visit_action", "matomo_log_conversion"}
 	for _, table := range tables {
-		_, err := tdb.db.Exec(fmt.Sprintf("TRUNCATE TABLE matomo.%s", table))
+		_, err := tdb.db.ExecContext(t.Context(), "TRUNCATE TABLE "+tdb.table(table))
 		require.NoError(t, err, "清空表 %s 失败", table)
 	}
+}
+
+func (tdb *TestDB) table(name string) string {
+	return fmt.Sprintf("`%s`.`%s`", tdb.dbName, name)
+}
+
+func testServerURL(t *testing.T) string {
+	t.Helper()
+	serverURL := os.Getenv("MATOMO_RECEIVER_TEST_SERVER_URL")
+	if serverURL == "" {
+		t.Skip("MATOMO_RECEIVER_TEST_SERVER_URL is required and must use the same isolated stores")
+	}
+	return serverURL
 }
 
 func (tdb *TestDB) close() {
@@ -71,30 +115,30 @@ func (tdb *TestDB) close() {
 
 // VisitRow 表示 log_visit 表的一行数据
 type VisitRow struct {
-	IDVisit               int64
-	VisitorLocaltime      string
-	ConfigCookie          int
-	ConfigPDF             int
-	ConfigFlash           int
-	ConfigJava            int
-	ConfigQuickTime       int
-	ConfigRealPlayer      int
-	ConfigSilverlight     int
-	ConfigWindowsMedia    int
-	VisitEntryActionURL   sql.NullInt64
-	VisitEntryActionName  sql.NullInt64
-	VisitExitActionURL    sql.NullInt64
-	VisitExitActionName   sql.NullInt64
-	VisitTotalActions     int
+	IDVisit                int64
+	VisitorLocaltime       string
+	ConfigCookie           int
+	ConfigPDF              int
+	ConfigFlash            int
+	ConfigJava             int
+	ConfigQuickTime        int
+	ConfigRealPlayer       int
+	ConfigSilverlight      int
+	ConfigWindowsMedia     int
+	VisitEntryActionURL    sql.NullInt64
+	VisitEntryActionName   sql.NullInt64
+	VisitExitActionURL     sql.NullInt64
+	VisitExitActionName    sql.NullInt64
+	VisitTotalActions      int
 	VisitTotalInteractions int
-	LocationBrowserLang   string
-	VisitorCountVisits    int
-	VisitorReturning      int
-	CustomDimension1      sql.NullString
-	CustomDimension2      sql.NullString
-	CustomDimension3      sql.NullString
-	CustomDimension4      sql.NullString
-	CustomDimension5      sql.NullString
+	LocationBrowserLang    string
+	VisitorCountVisits     int
+	VisitorReturning       int
+	CustomDimension1       sql.NullString
+	CustomDimension2       sql.NullString
+	CustomDimension3       sql.NullString
+	CustomDimension4       sql.NullString
+	CustomDimension5       sql.NullString
 }
 
 // ActionRow 表示 log_action 表的一行数据
@@ -118,7 +162,7 @@ type LinkVisitActionRow struct {
 
 // 查询 log_visit 表（按 idvisit 查询）
 func (tdb *TestDB) queryVisit(t *testing.T, idVisit int64) *VisitRow {
-	query := `
+	query := fmt.Sprintf(`
 		SELECT
 			idvisit,
 			visitor_localtime,
@@ -131,9 +175,9 @@ func (tdb *TestDB) queryVisit(t *testing.T, idVisit int64) *VisitRow {
 			visitor_count_visits, visitor_returning,
 			custom_dimension_1, custom_dimension_2, custom_dimension_3,
 			custom_dimension_4, custom_dimension_5
-		FROM matomo.matomo_log_visit
+		FROM %s
 		WHERE idvisit = ?
-	`
+	`, tdb.table("matomo_log_visit"))
 
 	var v VisitRow
 	err := tdb.db.QueryRow(query, idVisit).Scan(
@@ -159,7 +203,7 @@ func (tdb *TestDB) queryVisit(t *testing.T, idVisit int64) *VisitRow {
 
 // 查询最新的 visit 记录（按 visit_first_action_time 降序）
 func (tdb *TestDB) queryLatestVisit(t *testing.T) *VisitRow {
-	query := `
+	query := fmt.Sprintf(`
 		SELECT
 			idvisit,
 			visitor_localtime,
@@ -172,10 +216,10 @@ func (tdb *TestDB) queryLatestVisit(t *testing.T) *VisitRow {
 			visitor_count_visits, visitor_returning,
 			custom_dimension_1, custom_dimension_2, custom_dimension_3,
 			custom_dimension_4, custom_dimension_5
-		FROM matomo.matomo_log_visit
+		FROM %s
 		ORDER BY visit_first_action_time DESC
 		LIMIT 1
-	`
+	`, tdb.table("matomo_log_visit"))
 
 	var v VisitRow
 	err := tdb.db.QueryRow(query).Scan(
@@ -201,7 +245,7 @@ func (tdb *TestDB) queryLatestVisit(t *testing.T) *VisitRow {
 
 // 查询所有 log_action 记录
 func (tdb *TestDB) queryAllActions(t *testing.T) []ActionRow {
-	query := `SELECT idaction, name, hash, type, url_prefix FROM matomo.matomo_log_action`
+	query := "SELECT idaction, name, hash, type, url_prefix FROM " + tdb.table("matomo_log_action")
 
 	rows, err := tdb.db.Query(query)
 	require.NoError(t, err, "查询 log_action 失败")
@@ -220,13 +264,13 @@ func (tdb *TestDB) queryAllActions(t *testing.T) []ActionRow {
 
 // 查询 log_link_visit_action 记录
 func (tdb *TestDB) queryLinks(t *testing.T, idVisit int64) []LinkVisitActionRow {
-	query := `
+	query := fmt.Sprintf(`
 		SELECT idlink_va, idvisit, idaction_url, idaction_name,
 		       pageview_position, time_spent
-		FROM matomo.matomo_log_link_visit_action
+		FROM %s
 		WHERE idvisit = ?
 		ORDER BY server_time
-	`
+	`, tdb.table("matomo_log_link_visit_action"))
 
 	rows, err := tdb.db.Query(query, idVisit)
 	require.NoError(t, err, "查询 log_link_visit_action 失败")
@@ -247,7 +291,7 @@ func (tdb *TestDB) queryLinks(t *testing.T, idVisit int64) []LinkVisitActionRow 
 // 查询表记录数
 func (tdb *TestDB) countRows(t *testing.T, table string) int {
 	var count int
-	query := fmt.Sprintf("SELECT COUNT(*) FROM matomo.matomo_%s", table)
+	query := "SELECT COUNT(*) FROM " + tdb.table("matomo_"+table)
 	err := tdb.db.QueryRow(query).Scan(&count)
 	require.NoError(t, err, "查询 %s 表记录数失败", table)
 	return count
@@ -261,7 +305,7 @@ func TestMultiTableEnrichedFields(t *testing.T) {
 
 	tdb := setupTestDB(t)
 	defer tdb.close()
-	client := NewMatomoClient("http://localhost:8080")
+	client := NewMatomoClient(testServerURL(t))
 
 	t.Run("插件检测字段", func(t *testing.T) {
 		tdb.cleanup(t)
@@ -332,7 +376,7 @@ func TestMultiTableActions(t *testing.T) {
 
 	tdb := setupTestDB(t)
 	defer tdb.close()
-	client := NewMatomoClient("http://localhost:8080")
+	client := NewMatomoClient(testServerURL(t))
 
 	t.Run("Actions 应该插入到 log_action 表", func(t *testing.T) {
 		tdb.cleanup(t)
@@ -407,7 +451,7 @@ func TestMultiTableVisitBehavior(t *testing.T) {
 
 	tdb := setupTestDB(t)
 	defer tdb.close()
-	client := NewMatomoClient("http://localhost:8080")
+	client := NewMatomoClient(testServerURL(t))
 
 	t.Run("新访客首次访问", func(t *testing.T) {
 		tdb.cleanup(t)
@@ -474,7 +518,7 @@ func TestMultiTableDataIntegrity(t *testing.T) {
 
 	tdb := setupTestDB(t)
 	defer tdb.close()
-	client := NewMatomoClient("http://localhost:8080")
+	client := NewMatomoClient(testServerURL(t))
 
 	t.Run("log_link_visit_action 的 action IDs 应该存在于 log_action", func(t *testing.T) {
 		tdb.cleanup(t)

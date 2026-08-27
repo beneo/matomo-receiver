@@ -10,7 +10,7 @@ import (
 )
 
 type mockSink struct {
-	mu     sync.Mutex
+	mu      sync.Mutex
 	batches [][]model.Event
 	err     error
 }
@@ -51,7 +51,6 @@ func TestBatcherFlushBySize(t *testing.T) {
 func TestBatcherQueueFull(t *testing.T) {
 	sink := &mockSink{}
 	b := NewBatcher(sink, 10, time.Second, 1, time.Second)
-	b.Start()
 	defer b.Close()
 
 	ctx := context.Background()
@@ -60,4 +59,3 @@ func TestBatcherQueueFull(t *testing.T) {
 		t.Fatalf("expected queue full, got %v", err)
 	}
 }
-

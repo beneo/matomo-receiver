@@ -91,8 +91,11 @@ func (s *SinkAdapter) Insert(ctx context.Context, events []*domain.Event) error 
 			return fmt.Errorf("visit state error: %w", err)
 		}
 
-		// Set initial fields on new visit
-		if isNewVisit {
+		// 新 visit，或 Redis 里的旧 visit 尚未锁存过初始字段时，执行一次富化写入。
+		// 用 InitialFieldsSet 锁存而非判断某个富化结果是否为空：后者在 GeoIP/UA 解析
+		// 失败时永远成立，会让每个 hit 都重跑 SetInitialFields，把首次归因覆盖成末次归因。
+		shouldSetInitialFields := isNewVisit || !state.InitialFieldsSet
+		if shouldSetInitialFields {
 			// Generate config_id (browser fingerprint) using PHP Matomo's algorithm
 			plugins := map[string]bool{
 				"fla":    evt.ConfigFlash != nil && *evt.ConfigFlash == 1,
@@ -631,23 +634,8 @@ func (s *SinkAdapter) buildDomainLinkRow(ctx context.Context, evt *domain.Event,
 	}
 
 	// Custom dimensions - extract from map
-	if evt.CustomDimensions != nil {
-		if v, ok := evt.CustomDimensions[1]; ok {
-			lr.CustomDimension1 = v
-		}
-		if v, ok := evt.CustomDimensions[2]; ok {
-			lr.CustomDimension2 = v
-		}
-		if v, ok := evt.CustomDimensions[3]; ok {
-			lr.CustomDimension3 = v
-		}
-		if v, ok := evt.CustomDimensions[4]; ok {
-			lr.CustomDimension4 = v
-		}
-		if v, ok := evt.CustomDimensions[5]; ok {
-			lr.CustomDimension5 = v
-		}
-	}
+	// Action-scope Custom Dimensions require site-scoped configuration and are
+	// intentionally not written by the current supported path.
 
 	if evt.ActionURLID > 0 {
 		lr.ActionURL = &evt.ActionURLID
@@ -749,14 +737,14 @@ func (s *SinkAdapter) insertDomainVisits(ctx context.Context, rows map[int64]dom
 
 	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
-	var args []interface{}
+	var args []any
 
 	for _, r := range rows {
 		placeholders = append(placeholders, valuePlaceholder)
-		// Convert to BINARY types for PHP Matomo compatibility
-		visitorBin := HexToBinaryOrNil(r.VisitorID)
-		configIDBin := HexToBinaryOrNil(r.ConfigID)
-		locationIPBin := IPToBinaryOrNil(r.LocationIP)
+		// Convert to VARCHAR hex string format (not binary)
+		visitorHex := VisitorIDOrNil(r.VisitorID)
+		configIDHex := ConfigIDOrNil(r.ConfigID)
+		locationIP := IPToStringOrNil(r.LocationIP)
 
 		// profilable: 1 if visitor has cookie, 0 otherwise
 		profilable := 0
@@ -765,7 +753,7 @@ func (s *SinkAdapter) insertDomainVisits(ctx context.Context, rows map[int64]dom
 		}
 
 		args = append(args,
-			r.IDVisit, r.SiteID, visitorBin, r.LastActionTime, configIDBin, locationIPBin,
+			r.IDVisit, r.SiteID, visitorHex, r.LastActionTime, configIDHex, locationIP,
 			// 访客标识
 			profilable, nilIfEmpty(r.UserID), r.FirstActionTime,
 			// 目标/购买
@@ -822,7 +810,7 @@ func (s *SinkAdapter) insertDomainActions(ctx context.Context, rows []domainActi
 	cols := []string{"idaction", "name", "hash", "type", "url_prefix"}
 	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
-	var args []interface{}
+	var args []any
 
 	for _, r := range rows {
 		placeholders = append(placeholders, valuePlaceholder)
@@ -871,15 +859,15 @@ func (s *SinkAdapter) insertDomainLinks(ctx context.Context, rows []domainLinkRo
 
 	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
-	var args []interface{}
+	var args []any
 
 	for _, r := range rows {
 		placeholders = append(placeholders, valuePlaceholder)
-		// Convert to BINARY type for PHP Matomo compatibility
-		visitorBin := HexToBinaryOrNil(r.VisitorID)
+		// Convert to VARCHAR hex string format
+		visitorHex := VisitorIDOrNil(r.VisitorID)
 
 		args = append(args,
-			r.LinkID, r.SiteID, visitorBin, r.VisitID,
+			r.LinkID, r.SiteID, visitorHex, r.VisitID,
 			r.ActionURLRef, r.ActionNameRef, r.CustomFloat,
 			r.PageviewPos, r.ServerTime, nilIfEmpty(r.PageviewID),
 			r.ActionName, r.ActionURL, nilIfEmpty(r.SearchCat), r.SearchCount,
@@ -962,15 +950,15 @@ func (s *SinkAdapter) insertConversions(ctx context.Context, conversions []*doma
 
 	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
-	var args []interface{}
+	var args []any
 
 	for _, c := range conversions {
 		placeholders = append(placeholders, valuePlaceholder)
-		// Convert to BINARY types for PHP Matomo compatibility
-		visitorBin := HexToBinaryOrNil(c.VisitorID)
+		// Convert to VARCHAR hex string format
+		visitorHex := VisitorIDOrNil(c.VisitorID)
 
 		args = append(args,
-			c.IDVisit, c.IDSite, visitorBin, c.ServerTime,
+			c.IDVisit, c.IDSite, visitorHex, c.ServerTime,
 			c.IDActionURL, nil, c.IDGoal, 0, // idlink_va, buster
 			nilIfEmpty(c.OrderID), c.Items, c.URL, c.Revenue,
 			c.RevenueShipping, c.RevenueSubtotal, c.RevenueTax, c.RevenueDiscount,
@@ -1013,16 +1001,16 @@ func (s *SinkAdapter) insertConversionItems(ctx context.Context, items []*domain
 
 	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
-	var args []interface{}
+	var args []any
 
 	for _, item := range items {
 		placeholders = append(placeholders, valuePlaceholder)
-		// Convert to BINARY type for PHP Matomo compatibility
-		visitorBin := HexToBinaryOrNil(item.VisitorID)
+		// Convert to VARCHAR hex string format
+		visitorHex := VisitorIDOrNil(item.VisitorID)
 
 		// PHP requires all idaction_* fields to be NOT NULL, values default to 0 in Go struct
 		args = append(args,
-			item.IDSite, visitorBin, item.ServerTime, item.IDVisit, item.IDOrder,
+			item.IDSite, visitorHex, item.ServerTime, item.IDVisit, item.IDOrder,
 			item.IDActionSKU,
 			item.IDActionName, item.IDActionCategory,
 			item.IDActionCategory2, item.IDActionCategory3,

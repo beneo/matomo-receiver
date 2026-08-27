@@ -81,6 +81,6 @@ func (c *Client) DB() *sql.DB {
 }
 
 // ExecContext executes a query without returning any rows.
-func (c *Client) ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
+func (c *Client) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	return c.db.ExecContext(ctx, query, args...)
 }

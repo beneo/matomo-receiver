@@ -105,14 +105,20 @@ CREATE TABLE IF NOT EXISTS matomo_log_visit (
     custom_dimension_2 VARCHAR(255),
     custom_dimension_3 VARCHAR(255),
     custom_dimension_4 VARCHAR(255),
-    custom_dimension_5 VARCHAR(255)
+    custom_dimension_5 VARCHAR(255),
+
+    INDEX idx_log_visit_idsite (idsite) USING BITMAP,
+    INDEX idx_log_visit_returning (visitor_returning) USING BITMAP,
+    INDEX idx_log_visit_referer_type (referer_type) USING BITMAP,
+    INDEX idx_log_visit_device_type (config_device_type) USING BITMAP
 )
 PRIMARY KEY(idvisit, visit_first_action_time)
 PARTITION BY date_trunc('day', visit_first_action_time)
 DISTRIBUTED BY HASH(idvisit) BUCKETS 3
 PROPERTIES(
     "replication_num" = "3",
-    "enable_persistent_index" = "true"
+    "enable_persistent_index" = "true",
+    "bloom_filter_columns" = "idvisitor"
 );
 
 -- ============================================================================
@@ -123,9 +129,11 @@ PROPERTIES(
 CREATE TABLE IF NOT EXISTS matomo_log_action (
     idaction BIGINT NOT NULL COMMENT '动作ID (Snowflake生成，对齐MySQL AUTO_INCREMENT)',
     name VARCHAR(4096) COMMENT '动作名称/URL',
-    hash INT NOT NULL COMMENT 'name的hash值 (CRC32对齐PHP)',
+    hash BIGINT NOT NULL COMMENT 'name的无符号32位CRC32值 (0..4294967295)',
     type TINYINT COMMENT '1=URL,4=页面标题,10=事件类别,11=事件动作,12=事件名称',
-    url_prefix TINYINT COMMENT 'URL前缀类型：0=http://,1=https://'
+    url_prefix TINYINT COMMENT 'URL前缀类型：0=http://,1=https://',
+
+    INDEX idx_log_action_type (type) USING BITMAP
 )
 PRIMARY KEY(idaction)
 DISTRIBUTED BY HASH(idaction) BUCKETS 10
@@ -205,14 +213,17 @@ CREATE TABLE IF NOT EXISTS matomo_log_link_visit_action (
     custom_dimension_2 VARCHAR(255),
     custom_dimension_3 VARCHAR(255),
     custom_dimension_4 VARCHAR(255),
-    custom_dimension_5 VARCHAR(255)
+    custom_dimension_5 VARCHAR(255),
+
+    INDEX idx_log_link_idsite (idsite) USING BITMAP
 )
 PRIMARY KEY(idlink_va, server_time)
 PARTITION BY date_trunc('day', server_time)
 DISTRIBUTED BY HASH(idlink_va) BUCKETS 3
 PROPERTIES(
     "replication_num" = "3",
-    "enable_persistent_index" = "true"
+    "enable_persistent_index" = "true",
+    "bloom_filter_columns" = "idvisitor"
 );
 
 -- ============================================================================
@@ -224,7 +235,7 @@ PROPERTIES(
 CREATE TABLE IF NOT EXISTS matomo_log_conversion (
     idvisit BIGINT NOT NULL,
     idgoal INT NOT NULL COMMENT '目标ID (0=订单,-1=购物车)',
-    buster INT NOT NULL COMMENT '同一目标多次转化的序号',
+    buster BIGINT NOT NULL COMMENT 'PHP 无符号 32 位哈希或同一目标多次转化的序号',
 
     -- 非主键字段
     idsite INT NOT NULL,
@@ -278,7 +289,10 @@ CREATE TABLE IF NOT EXISTS matomo_log_conversion (
     custom_dimension_2 VARCHAR(255),
     custom_dimension_3 VARCHAR(255),
     custom_dimension_4 VARCHAR(255),
-    custom_dimension_5 VARCHAR(255)
+    custom_dimension_5 VARCHAR(255),
+
+    INDEX idx_log_conversion_idsite (idsite) USING BITMAP,
+    INDEX idx_log_conversion_idgoal (idgoal) USING BITMAP
 )
 PRIMARY KEY(idvisit, idgoal, buster)
 DISTRIBUTED BY HASH(idvisit) BUCKETS 10
@@ -301,7 +315,7 @@ CREATE TABLE IF NOT EXISTS matomo_log_conversion_unique (
     -- 与 matomo_log_conversion 一致的主键字段
     idvisit BIGINT NOT NULL,
     idgoal INT NOT NULL COMMENT '目标ID (0=订单,-1=购物车)',
-    buster INT NOT NULL COMMENT '同一目标多次转化的序号',
+    buster BIGINT NOT NULL COMMENT 'PHP 无符号 32 位哈希或同一目标多次转化的序号',
 
     -- 与 matomo_log_conversion 一致的字段
     idvisitor VARCHAR(16) NOT NULL COMMENT 'hex(8字节) - 访客ID',
@@ -353,7 +367,9 @@ CREATE TABLE IF NOT EXISTS matomo_log_conversion_unique (
     custom_dimension_2 VARCHAR(255),
     custom_dimension_3 VARCHAR(255),
     custom_dimension_4 VARCHAR(255),
-    custom_dimension_5 VARCHAR(255)
+    custom_dimension_5 VARCHAR(255),
+
+    INDEX idx_log_conversion_unique_idsite (idsite) USING BITMAP
 )
 PRIMARY KEY(idsite, idorder)
 DISTRIBUTED BY HASH(idsite) BUCKETS 10
@@ -387,7 +403,9 @@ CREATE TABLE IF NOT EXISTS matomo_log_conversion_item (
 
     price DOUBLE NOT NULL COMMENT '商品价格',
     quantity INT NOT NULL COMMENT '数量',
-    deleted TINYINT NOT NULL COMMENT '删除标记'
+    deleted TINYINT NOT NULL COMMENT '删除标记',
+
+    INDEX idx_log_item_idsite (idsite) USING BITMAP
 )
 PRIMARY KEY(idvisit, idorder, idaction_sku)
 DISTRIBUTED BY HASH(idvisit) BUCKETS 10
@@ -413,49 +431,3 @@ PROPERTIES(
     "replication_num" = "3",
     "enable_persistent_index" = "true"
 );
-
--- ============================================================================
--- 7. 索引 (BITMAP - 仅低基数列)
--- 说明：
---   - StarRocks PRIMARY KEY 表主键列自带排序索引，无需额外创建
---   - BITMAP 索引仅适合低基数列 (idsite, type, referer_type 等)
---   - 高基数列 (idvisitor, hash) 不适合 BITMAP，可用 Bloom Filter
---   - StarRocks BITMAP 不支持复合索引，需分别创建单列索引
---   - StarRocks 不支持 IF NOT EXISTS，重复创建会报错，需先检查
--- ============================================================================
-
--- matomo_log_visit
-CREATE INDEX idx_log_visit_idsite ON matomo_log_visit (idsite) USING BITMAP;
-CREATE INDEX idx_log_visit_returning ON matomo_log_visit (visitor_returning) USING BITMAP;
-CREATE INDEX idx_log_visit_referer_type ON matomo_log_visit (referer_type) USING BITMAP;
-CREATE INDEX idx_log_visit_device_type ON matomo_log_visit (config_device_type) USING BITMAP;
-
--- matomo_log_action
-CREATE INDEX idx_log_action_type ON matomo_log_action (type) USING BITMAP;
-
--- matomo_log_link_visit_action
-CREATE INDEX idx_log_link_idsite ON matomo_log_link_visit_action (idsite) USING BITMAP;
-
--- matomo_log_conversion
-CREATE INDEX idx_log_conversion_idsite ON matomo_log_conversion (idsite) USING BITMAP;
-CREATE INDEX idx_log_conversion_idgoal ON matomo_log_conversion (idgoal) USING BITMAP;
-
--- matomo_log_conversion_unique
-CREATE INDEX idx_log_conversion_unique_idsite ON matomo_log_conversion_unique (idsite) USING BITMAP;
-
--- matomo_log_conversion_item
-CREATE INDEX idx_log_item_idsite ON matomo_log_conversion_item (idsite) USING BITMAP;
-
--- ============================================================================
--- 8. Bloom Filter (高基数列精确匹配)
--- 说明：
---   - Bloom Filter 适合高基数列的等值查询 (WHERE idvisitor = X)
---   - 可快速判断某值"一定不存在"，减少磁盘扫描
---   - 与 BITMAP 互补：BITMAP 用于低基数，Bloom Filter 用于高基数
--- ============================================================================
-
--- idvisitor: 8字节访客唯一标识，高基数，常用于按访客查询历史访问
-ALTER TABLE matomo_log_visit SET ("bloom_filter_columns" = "idvisitor");
-
--- idvisitor 在 log_link_visit_action 也常用于 JOIN
-ALTER TABLE matomo_log_link_visit_action SET ("bloom_filter_columns" = "idvisitor");

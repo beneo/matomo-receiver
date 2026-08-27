@@ -13,26 +13,26 @@ import (
 
 // VisitConfig holds configuration for the visit manager.
 type VisitConfig struct {
-	VisitStateStore       *cache.VisitStateStore
-	VisitorCountStore     *cache.VisitorCountStore // For visitor_count_visits tracking
-	HeuristicAttrStore    *cache.HeuristicAttributionStore
-	VisitTimeout          time.Duration            // Session timeout (default 30 min)
-	AttributionWindow     time.Duration            // Campaign attribution window (default 6 months)
-	TrustProvidedConfig   bool                     // Trust config_id from request (requires auth)
-	EnableHeuristicAttr   bool                     // Enable heuristic visitor attribution (default false)
-	MatomoSalt            string                   // Global salt for config_id generation
+	VisitStateStore     *cache.VisitStateStore
+	VisitorCountStore   *cache.VisitorCountStore // For visitor_count_visits tracking
+	HeuristicAttrStore  *cache.HeuristicAttributionStore
+	VisitTimeout        time.Duration // Session timeout (default 30 min)
+	AttributionWindow   time.Duration // Campaign attribution window (default 6 months)
+	TrustProvidedConfig bool          // Trust config_id from request (requires auth)
+	EnableHeuristicAttr bool          // Enable heuristic visitor attribution (default false)
+	MatomoSalt          string        // Global salt for config_id generation
 }
 
 // visitManager implements the VisitManager interface.
 type visitManager struct {
-	visitStateStore      *cache.VisitStateStore
-	visitorCountStore    *cache.VisitorCountStore
-	heuristicAttrStore   *cache.HeuristicAttributionStore
-	visitTimeout         time.Duration
-	attributionWindow    time.Duration
-	trustConfig          bool
-	enableHeuristicAttr  bool
-	matomoSalt           string
+	visitStateStore     *cache.VisitStateStore
+	visitorCountStore   *cache.VisitorCountStore
+	heuristicAttrStore  *cache.HeuristicAttributionStore
+	visitTimeout        time.Duration
+	attributionWindow   time.Duration
+	trustConfig         bool
+	enableHeuristicAttr bool
+	matomoSalt          string
 }
 
 // NewVisitManager creates a new VisitManager instance.
@@ -48,14 +48,14 @@ func NewVisitManager(cfg VisitConfig) VisitManager {
 	}
 
 	return &visitManager{
-		visitStateStore:      cfg.VisitStateStore,
-		visitorCountStore:    cfg.VisitorCountStore,
-		heuristicAttrStore:   cfg.HeuristicAttrStore,
-		visitTimeout:         timeout,
-		attributionWindow:    attributionWindow,
-		trustConfig:          cfg.TrustProvidedConfig,
-		enableHeuristicAttr:  cfg.EnableHeuristicAttr,
-		matomoSalt:           cfg.MatomoSalt,
+		visitStateStore:     cfg.VisitStateStore,
+		visitorCountStore:   cfg.VisitorCountStore,
+		heuristicAttrStore:  cfg.HeuristicAttrStore,
+		visitTimeout:        timeout,
+		attributionWindow:   attributionWindow,
+		trustConfig:         cfg.TrustProvidedConfig,
+		enableHeuristicAttr: cfg.EnableHeuristicAttr,
+		matomoSalt:          cfg.MatomoSalt,
 	}
 }
 

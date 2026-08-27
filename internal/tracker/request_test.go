@@ -383,6 +383,26 @@ func TestRequestParser_Parse_GoalValidation(t *testing.T) {
 	}
 }
 
+func TestRequestParser_NormalizesPHPEmptyZeroOrderID(t *testing.T) {
+	parser := NewRequestParser(4 * time.Hour)
+	parsed, err := parser.Parse(t.Context(), &RequestMeta{
+		Method: "GET",
+		QueryParams: url.Values{
+			"idsite": {"1"},
+			"rec":    {"1"},
+			"idgoal": {"0"},
+			"ec_id":  {"0"},
+		},
+		ReceivedAt: time.Date(2026, 8, 27, 8, 2, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if parsed.EcommerceID != "" {
+		t.Fatalf("parsed ec_id = %q, want PHP-empty cart identity", parsed.EcommerceID)
+	}
+}
+
 func TestRequestParser_Parse_CustomDimensions(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
 	ctx := context.Background()
@@ -470,23 +490,23 @@ func TestRequestParser_Parse_Timestamp(t *testing.T) {
 			wantDeltaNil: true,
 		},
 		{
-			name: "cdt datetime format",
+			name: "cdt datetime format (ignored)",
 			params: url.Values{
 				"idsite": {"1"},
 				"rec":    {"1"},
 				"cdt":    {now.Add(-1 * time.Hour).Format("2006-01-02 15:04:05")},
 			},
-			wantCustom:   true,
+			wantCustom:   false, // cdt is now ignored to avoid timezone issues
 			wantDeltaNil: true,
 		},
 		{
-			name: "cdt unix timestamp",
+			name: "cdt unix timestamp (ignored)",
 			params: url.Values{
 				"idsite": {"1"},
 				"rec":    {"1"},
 				"cdt":    {fmt.Sprintf("%d", now.Add(-2*time.Hour).Unix())},
 			},
-			wantCustom:   true,
+			wantCustom:   false, // cdt is now ignored to avoid timezone issues
 			wantDeltaNil: true,
 		},
 		{
@@ -589,22 +609,22 @@ func TestRequestParser_Parse_CustomVars(t *testing.T) {
 	now := time.Now()
 
 	tests := []struct {
-		name       string
-		cvarValue  string
-		wantCount  int
-		wantFirst  [2]string
+		name      string
+		cvarValue string
+		wantCount int
+		wantFirst [2]string
 	}{
 		{
-			name:       "PHP format - indexed arrays",
-			cvarValue:  `{"1":["color","blue"],"2":["size","large"]}`,
-			wantCount:  2,
-			wantFirst:  [2]string{"color", "blue"},
+			name:      "PHP format - indexed arrays",
+			cvarValue: `{"1":["color","blue"],"2":["size","large"]}`,
+			wantCount: 2,
+			wantFirst: [2]string{"color", "blue"},
 		},
 		{
-			name:       "single custom var",
-			cvarValue:  `{"1":["key","value"]}`,
-			wantCount:  1,
-			wantFirst:  [2]string{"key", "value"},
+			name:      "single custom var",
+			cvarValue: `{"1":["key","value"]}`,
+			wantCount: 1,
+			wantFirst: [2]string{"key", "value"},
 		},
 		{
 			name:      "empty object",

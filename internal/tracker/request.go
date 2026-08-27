@@ -187,6 +187,9 @@ func (p *requestParser) Parse(ctx context.Context, meta *RequestMeta) (*ParsedRe
 
 	// ============ Ecommerce Parameters ============
 	req.EcommerceID = values.Get("ec_id")
+	if !isEcommerceOrderID(req.EcommerceID) {
+		req.EcommerceID = ""
+	}
 	req.EcommerceItems = values.Get("ec_items")
 	req.EcommerceSubtotal = parseOptionalFloat(values.Get("ec_st"))
 	req.EcommerceTax = parseOptionalFloat(values.Get("ec_tx"))
@@ -288,60 +291,21 @@ func (p *requestParser) Parse(ctx context.Context, meta *RequestMeta) (*ParsedRe
 		now = time.Now()
 	}
 
-	eventTime, hasCustomTime := p.parseEventTime(values, now, req.ClockDeltaOffset)
-	req.EventTime = eventTime
-	req.HasCustomTime = hasCustomTime
-
-	// Store custom time for auth validation
-	if hasCustomTime {
-		req.CustomTime = &eventTime
-	}
+	// 事件时间一律取服务端接收时间。
+	//
+	// 与 PHP Matomo (core/Tracker/Request.php::getCustomTimestamp) 的有意偏离：
+	// 我们不采信 cdt / cdo。cdt 是不带时区的本地时间字符串，服务端按自身时区解析，
+	// UTC+1 用户的 17:00 会被记成北京时间 17:00；且在未接鉴权前，任意客户端都能伪造事件时间。
+	//
+	// 访客本地时钟走 h/m/s → VisitorLocaltime（见上文），与事件时间是两回事，不受此影响。
+	// HasCustomTime / CustomTime 因此恒为零值，重新支持 cdt 时需连同鉴权一起恢复。
+	req.EventTime = now
 
 	return req, nil
 }
 
-// parseEventTime parses event timestamp from various parameters.
-// Returns the parsed time and whether a custom time (cdt) was provided.
-// PHP: core/Tracker/Request.php::getCustomTimestamp()
-func (p *requestParser) parseEventTime(values url.Values, now time.Time, cdo *int64) (time.Time, bool) {
-	var eventTime time.Time
-	hasCustomTime := false
-
-	// cdt - Custom datetime (YYYY-MM-DD HH:MM:SS or Unix timestamp)
-	if cdt := values.Get("cdt"); cdt != "" {
-		// Try standard format first
-		if ts, err := time.ParseInLocation("2006-01-02 15:04:05", cdt, time.Local); err == nil {
-			eventTime = ts
-			hasCustomTime = true
-		} else if unix, err := strconv.ParseInt(cdt, 10, 64); err == nil {
-			// Try Unix timestamp
-			eventTime = time.Unix(unix, 0)
-			hasCustomTime = true
-		}
-	}
-
-	// If no cdt, try h/m/s - Time of day components
-	if !hasCustomTime {
-		h := values.Get("h")
-		m := values.Get("m")
-		s := values.Get("s")
-		if h != "" || m != "" || s != "" {
-			hh, _ := strconv.Atoi(h)
-			mm, _ := strconv.Atoi(m)
-			ss, _ := strconv.Atoi(s)
-			eventTime = time.Date(now.Year(), now.Month(), now.Day(), hh, mm, ss, 0, now.Location())
-		} else {
-			eventTime = now
-		}
-	}
-
-	// Apply clock delta offset (cdo) if provided
-	// PHP: cdo is the difference between client and server time in seconds
-	if cdo != nil && *cdo != 0 {
-		eventTime = eventTime.Add(time.Duration(*cdo) * time.Second)
-	}
-
-	return eventTime, hasCustomTime
+func isEcommerceOrderID(value string) bool {
+	return value != "" && value != "0"
 }
 
 // hasEventParams checks if any event parameter is present.

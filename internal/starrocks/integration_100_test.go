@@ -1,3 +1,4 @@
+//go:build integration
 // +build integration
 
 package starrocks
@@ -18,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
 	"github.com/beneo/matomo-receiver/internal/cache"
 	"github.com/beneo/matomo-receiver/internal/ingest"
 	"github.com/beneo/matomo-receiver/internal/model"
@@ -31,22 +34,26 @@ const testSiteID = 99 // 使用独立的测试站点ID
 func TestIntegration100Requests(t *testing.T) {
 	ctx := context.Background()
 
-	// Environment configuration (support Docker)
-	redisAddr := getEnv("REDIS_ADDR", "127.0.0.1:6379")
-	starrocksHost := getEnv("STARROCKS_HOST", "127.0.0.1")
-	starrocksPort := getEnv("STARROCKS_PORT", "9030")
-	starrocksDB := getEnv("STARROCKS_DB", "matomo")
+	redisAddr := os.Getenv("REDIS_TEST_ADDR")
+	if redisAddr == "" {
+		t.Skip("REDIS_TEST_ADDR is required for destructive integration tests")
+	}
+	redisDB, err := strconv.Atoi(os.Getenv("REDIS_TEST_DB"))
+	if err != nil || redisDB <= 0 {
+		t.Fatalf("REDIS_TEST_DB must be a dedicated database greater than zero")
+	}
+	dsn := testDSN(t)
 
 	t.Logf("🔧 Configuration:")
-	t.Logf("  Redis: %s", redisAddr)
-	t.Logf("  StarRocks: %s:%s/%s", starrocksHost, starrocksPort, starrocksDB)
+	t.Logf("  Redis: %s db=%d", redisAddr, redisDB)
+	t.Log("  StarRocks: isolated STARROCKS_TEST_DSN")
 	t.Log()
 
 	// 1. 连接 Redis
 	t.Log("📡 Connecting to Redis...")
 	cacheClient, err := cache.NewRedisClient(cache.RedisConfig{
 		Addr: redisAddr,
-		DB:   0,
+		DB:   redisDB,
 	})
 	if err != nil {
 		t.Skipf("Redis not available: %v", err)
@@ -57,28 +64,26 @@ func TestIntegration100Requests(t *testing.T) {
 
 	// 2. 连接 StarRocks (使用 interpolateParams=true，配合 UNHEX() 处理二进制数据)
 	t.Log("📡 Connecting to StarRocks...")
-	dsn := fmt.Sprintf("root:@tcp(%s:%s)/%s?interpolateParams=true", starrocksHost, starrocksPort, starrocksDB)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		t.Fatalf("Failed to connect to StarRocks: %v", err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	if err := db.PingContext(ctx); err != nil {
-		t.Skipf("StarRocks not available: %v\nHint: Start with Docker:\n  docker run -d -p 9030:9030 -p 8030:8030 starrocks/allin1-ubuntu:3.3-latest", err)
+		t.Fatalf("isolated StarRocks is not available: %v", err)
 	}
 	t.Log("✅ StarRocks connected\n")
 
 	// 3. 清理测试数据
 	cleanupTestData(t, db, testSiteID)
 	// 清理 Redis
-	cleanupRedis(t, redisClient, testSiteID)
+	cleanupRedis(t, redisClient)
 
-	// 4. 创建处理器
-	srv, batcher := setupTestServer(t, cacheClient, db)
+	// 4. 创建独立事实源和处理器
+	siteTable, goalTable := setupIntegrationFacts(t, db)
+	srv, batcher := setupTestServer(t, cacheClient, db, dsn, siteTable, goalTable)
 	defer srv.Close()
-	// Close batcher BEFORE Redis (defer executes in LIFO order)
-	// This ensures flush() completes while Redis is still alive
-	defer batcher.Close()
+	t.Cleanup(batcher.Close)
 
 	// 5. 生成并发送 100 条请求
 	t.Log("Generating and sending 100 requests...")
@@ -108,9 +113,22 @@ func TestIntegration100Requests(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// 6. 等待异步写入完成
-	t.Log("Waiting for async writes to complete...")
-	time.Sleep(3 * time.Second)
+	// 6. 停止接收并同步排空已接收事件，再查询 StarRocks。
+	t.Log("Draining accepted asynchronous writes...")
+	batcher.Close()
+	assertIntegrationRowCount(t, db, "matomo_log_action", "", nil, 53)
+	for _, expectation := range []struct {
+		table string
+		want  int
+	}{
+		{"matomo_log_visit", 15},
+		{"matomo_log_link_visit_action", 90},
+		{"matomo_log_conversion", 10},
+		{"matomo_log_conversion_unique", 5},
+		{"matomo_log_conversion_item", 10},
+	} {
+		assertIntegrationRowCount(t, db, expectation.table, "idsite = ?", []any{testSiteID}, expectation.want)
+	}
 
 	// 7. 验证数据并输出报告
 	t.Log("\n=== 字段覆盖率报告 ===\n")
@@ -374,7 +392,14 @@ func (g *requestGenerator) randomPvID() string {
 }
 
 // setupTestServer 创建测试服务器 - ALL FEATURES ENABLED
-func setupTestServer(t *testing.T, cacheClient *cache.RedisClient, db *sql.DB) (*httptest.Server, *ingest.Batcher) {
+func setupTestServer(
+	t *testing.T,
+	cacheClient *cache.RedisClient,
+	db *sql.DB,
+	dsn string,
+	siteTable string,
+	goalTable string,
+) (*httptest.Server, *ingest.Batcher) {
 	t.Log("🏗️  Setting up full-featured tracker (ALL features enabled)...")
 
 	// 创建 action cache
@@ -394,10 +419,27 @@ func setupTestServer(t *testing.T, cacheClient *cache.RedisClient, db *sql.DB) (
 
 	// 创建 site cache store
 	siteCacheStore := cache.NewSiteCacheStore(cacheClient, 5*time.Minute)
-	siteCache := tracker.NewSiteCache(siteCacheStore)
+	siteFactSource, err := tracker.NewSQLSiteFactSource(db, siteTable)
+	if err != nil {
+		t.Fatalf("create site fact source: %v", err)
+	}
+	goalFactSource, err := tracker.NewSQLGoalFactSource(db, goalTable)
+	if err != nil {
+		t.Fatalf("create goal fact source: %v", err)
+	}
+	siteCache := tracker.NewSiteCacheWithFactSources(siteCacheStore, siteFactSource, goalFactSource)
+	orderFactSource, err := tracker.NewSQLOrderFactSource(db, "matomo_log_conversion_unique")
+	if err != nil {
+		t.Fatalf("create order fact source: %v", err)
+	}
 
 	// 创建 StarRocks client
 	srClient := &Client{db: db}
+	actionFactSource, err := NewSQLActionFactSource(db, "matomo_log_action")
+	if err != nil {
+		t.Fatalf("create action fact source: %v", err)
+	}
+	actionCache.SetFactSource(actionFactSource)
 
 	// 创建 multi-table sink with conversion support
 	sink := NewMultiTableSinkWithConversions(
@@ -412,6 +454,41 @@ func setupTestServer(t *testing.T, cacheClient *cache.RedisClient, db *sql.DB) (
 		actionCache,
 		visitorProfileStore,
 	)
+	sink.SetMatomoSalt("test_salt_integration_100")
+	sink.SetGoalProvider(siteCache)
+	ecommerceCartSource, err := NewSQLEcommerceCartFactSource(
+		db,
+		"matomo_log_conversion",
+		"matomo_log_conversion_item",
+	)
+	if err != nil {
+		t.Fatalf("create ecommerce cart fact source: %v", err)
+	}
+	sink.SetEcommerceCartFactSource(ecommerceCartSource)
+	orderGuard := tracker.NewOrderGuard(orderFactSource)
+	sink.SetOrderGuard(orderGuard)
+
+	parsedDSN, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatalf("parse isolated StarRocks DSN: %v", err)
+	}
+	feHTTP := os.Getenv("STARROCKS_TEST_FE_HTTP")
+	if feHTTP == "" {
+		t.Fatal("STARROCKS_TEST_FE_HTTP is required when STARROCKS_TEST_DSN is set")
+	}
+	streamClient := NewStreamLoadClient(StreamLoadConfig{
+		FEAddr:                 feHTTP,
+		DB:                     parsedDSN.DBName,
+		User:                   parsedDSN.User,
+		Password:               parsedDSN.Passwd,
+		Timeout:                30 * time.Second,
+		StrictMode:             true,
+		MaxFilterRatio:         0,
+		RetryBackoffMs:         10,
+		DisableInternalRetries: true,
+	})
+	t.Cleanup(func() { _ = streamClient.Close() })
+	sink.SetStreamLoadClient(streamClient)
 
 	// 创建 batcher，使用小批量以便测试
 	batcher := ingest.NewBatcher(sink, 10, 500*time.Millisecond, 1000, 5*time.Second)
@@ -477,10 +554,11 @@ func setupTestServer(t *testing.T, cacheClient *cache.RedisClient, db *sql.DB) (
 			VisitTimeout:      30 * time.Minute,
 			MatomoSalt:        "test_salt_integration_100",
 		}),
-		Authenticator: tracker.NewAuthenticator(tracker.AuthConfig{TokenCache: tokenCache, AllowAnonymous: true}),
+		Authenticator:    tracker.NewAuthenticator(tracker.AuthConfig{TokenCache: tokenCache, AllowAnonymous: true}),
 		ExclusionChecker: tracker.NewExclusionChecker(),
 		GoalManager:      tracker.NewGoalManager(tracker.GoalManagerConfig{SiteCache: siteCache}),
 		SiteCache:        siteCache,
+		OrderGuard:       orderGuard,
 
 		// Data enrichment
 		DeviceDetector: deviceDetector,
@@ -559,8 +637,75 @@ func setupTestServer(t *testing.T, cacheClient *cache.RedisClient, db *sql.DB) (
 	return srv, batcher
 }
 
+func setupIntegrationFacts(t *testing.T, db *sql.DB) (string, string) {
+	t.Helper()
+	suffix := time.Now().UnixNano()
+	siteTable := fmt.Sprintf("matomo_site_integration_100_%d", suffix)
+	goalTable := fmt.Sprintf("matomo_goal_integration_100_%d", suffix)
+	createStatements := []string{
+		fmt.Sprintf(`CREATE TABLE %s (
+idsite BIGINT NOT NULL,
+name VARCHAR(90) NOT NULL,
+main_url VARCHAR(255) NOT NULL,
+timezone VARCHAR(50) NOT NULL,
+excluded_ips STRING NOT NULL,
+excluded_user_agents STRING NOT NULL,
+excluded_parameters STRING NOT NULL,
+sitesearch TINYINT NOT NULL,
+sitesearch_keyword_parameters STRING NOT NULL
+) ENGINE=OLAP
+DUPLICATE KEY(idsite)
+DISTRIBUTED BY HASH(idsite) BUCKETS 1
+PROPERTIES ("replication_num"="1")`, siteTable),
+		fmt.Sprintf(`CREATE TABLE %s (
+idsite BIGINT NOT NULL,
+idgoal INT NOT NULL,
+name VARCHAR(50) NOT NULL,
+description VARCHAR(255) NOT NULL,
+match_attribute VARCHAR(20) NOT NULL,
+pattern_type VARCHAR(25) NOT NULL,
+pattern VARCHAR(255) NOT NULL,
+case_sensitive TINYINT NOT NULL,
+allow_multiple TINYINT NOT NULL,
+revenue DOUBLE NOT NULL,
+event_value_as_revenue TINYINT NOT NULL,
+deleted TINYINT NOT NULL
+) ENGINE=OLAP
+DUPLICATE KEY(idsite,idgoal)
+DISTRIBUTED BY HASH(idsite) BUCKETS 1
+PROPERTIES ("replication_num"="1")`, goalTable),
+	}
+	for _, statement := range createStatements {
+		if _, err := db.ExecContext(t.Context(), statement); err != nil {
+			t.Fatalf("create isolated intake fact table: %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for _, table := range []string{goalTable, siteTable} {
+			if _, err := db.ExecContext(ctx, "DROP TABLE IF EXISTS "+table); err != nil {
+				t.Errorf("drop isolated intake fact table %s: %v", table, err)
+			}
+		}
+	})
+	if _, err := db.ExecContext(
+		t.Context(),
+		"INSERT INTO "+siteTable+" VALUES (99,'integration','https://example.com','UTC','','','',1,'q,query')",
+	); err != nil {
+		t.Fatalf("insert isolated site fact: %v", err)
+	}
+	if _, err := db.ExecContext(
+		t.Context(),
+		"INSERT INTO "+goalTable+" VALUES (99,1,'manual','integration manual goal','manually','contains','',0,1,0,0,0)",
+	); err != nil {
+		t.Fatalf("insert isolated goal fact: %v", err)
+	}
+	return siteTable, goalTable
+}
+
 // convertToModelEvents 转换事件类型
-func convertToModelEvents(events []interface{}) []model.Event {
+func convertToModelEvents(events []any) []model.Event {
 	result := make([]model.Event, 0, len(events))
 	for _, e := range events {
 		if evt, ok := e.(model.Event); ok {
@@ -586,12 +731,31 @@ func cleanupTestData(t *testing.T, db *sql.DB, siteID int64) {
 	}
 }
 
-func cleanupRedis(t *testing.T, client *redis.Client, siteID int64) {
-	ctx := context.Background()
-	pattern := fmt.Sprintf("visit:%d:*", siteID)
-	keys, _ := client.Keys(ctx, pattern).Result()
-	if len(keys) > 0 {
-		client.Del(ctx, keys...)
+func cleanupRedis(t *testing.T, client *redis.Client) {
+	if err := client.FlushDB(t.Context()).Err(); err != nil {
+		t.Fatalf("flush isolated Redis test database: %v", err)
+	}
+}
+
+func assertIntegrationRowCount(
+	t *testing.T,
+	db *sql.DB,
+	table string,
+	where string,
+	args []any,
+	want int,
+) {
+	t.Helper()
+	query := "SELECT COUNT(*) FROM " + table
+	if where != "" {
+		query += " WHERE " + where
+	}
+	var got int
+	if err := db.QueryRowContext(t.Context(), query, args...).Scan(&got); err != nil {
+		t.Fatalf("count %s: %v", table, err)
+	}
+	if got != want {
+		t.Fatalf("%s row count = %d, want %d", table, got, want)
 	}
 }
 
@@ -761,12 +925,4 @@ func printDataSamples(t *testing.T, db *sql.DB, siteID int64) {
 				idlinkVA, actionURL.Int64, actionName.Int64, timeSpent.Int64, timeSpentRef.Int64, pageviewPos.Int64)
 		}
 	}
-}
-
-// getEnv returns environment variable value or default
-func getEnv(key, defaultValue string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return defaultValue
 }

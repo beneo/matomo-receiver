@@ -1,121 +1,62 @@
 package starrocks
 
 import (
-	"database/sql/driver"
 	"encoding/hex"
-	"fmt"
 	"net"
+	"strings"
 )
 
-// HexBytes is a custom type for binary data that formats as hex literal for StarRocks.
-// When used with interpolateParams=true, it produces X'...' format.
-type HexBytes []byte
+// idvisitor / config_id 在本项目的 StarRocks schema 里是 VARCHAR(16)，存 16 位大写 hex 字符串，
+// location_ip 是 VARCHAR(39)，存点分/冒号文本 —— 与 PHP Matomo 的 BINARY(8) / VARBINARY(16) 不同。
+//
+// 迁移到 VARCHAR 之前这里还有一组 HexToBinary / IPToBinary / HexBytes 辅助函数，已随迁移删除：
+// 对 VARCHAR 列用 UNHEX() 或绑定 []byte，会把 16 字符 hex 写成 8 个原始字节，
+// 造成乱码且无法与其他表按 idvisitor JOIN。写入路径统一走下面这几个函数。
 
-// Value implements driver.Valuer interface to format binary as hex literal.
-// This is needed because StarRocks doesn't support prepared statements for PRIMARY KEY tables,
-// and raw []byte doesn't interpolate correctly.
-func (h HexBytes) Value() (driver.Value, error) {
-	if h == nil || len(h) == 0 {
-		return nil, nil
-	}
-	// Return as hex string - the go-sql-driver will quote it, producing 'abcd1234'
-	// But StarRocks needs X'abcd1234' format, so we use raw SQL instead
-	return hex.EncodeToString(h), nil
-}
-
-// FormatHexLiteral returns SQL hex literal format: X'...' or NULL
-// Use this for building SQL queries directly (not as parameter)
-func FormatHexLiteral(data []byte) string {
-	if data == nil || len(data) == 0 {
-		return "NULL"
-	}
-	return fmt.Sprintf("X'%s'", hex.EncodeToString(data))
-}
-
-// HexToBinary converts a 16-char hex string to 8-byte binary.
-// Used for idvisitor and config_id fields that are stored as BINARY(8) in PHP Matomo.
-// Example: "006497fb3925fb54" → []byte{0x00, 0x64, 0x97, 0xfb, 0x39, 0x25, 0xfb, 0x54}
-func HexToBinary(hexStr string) ([]byte, error) {
-	if hexStr == "" {
-		return nil, nil
-	}
+// VisitorIDToHex 规范化 16 位 hex 字符串（大写）。输入非法时返回空字符串。
+func VisitorIDToHex(hexStr string) string {
 	if len(hexStr) != 16 {
-		return nil, fmt.Errorf("hex string must be 16 characters, got %d", len(hexStr))
-	}
-	return hex.DecodeString(hexStr)
-}
-
-// HexToBinaryOrNil converts hex string to binary, returning nil on error.
-// Useful for INSERT statements where we want to silently handle invalid data.
-func HexToBinaryOrNil(hexStr string) []byte {
-	if hexStr == "" {
-		return nil
-	}
-	data, err := HexToBinary(hexStr)
-	if err != nil {
-		return nil
-	}
-	return data
-}
-
-// BinaryToHex converts 8-byte binary to 16-char hex string.
-// Used when reading BINARY(8) data back from the database.
-func BinaryToHex(data []byte) string {
-	if data == nil {
 		return ""
 	}
-	return hex.EncodeToString(data)
+	if _, err := hex.DecodeString(hexStr); err != nil {
+		return ""
+	}
+	return strings.ToUpper(hexStr)
 }
 
-// IPToBinary converts IP string to binary representation.
-// IPv4: 4 bytes, IPv6: 16 bytes
-// This matches PHP Matomo's varbinary(16) storage for location_ip.
-func IPToBinary(ipStr string) ([]byte, error) {
-	if ipStr == "" {
-		return nil, nil
-	}
+// ConfigIDToHex 规范化 config_id。与 visitor_id 同为 VARCHAR(16) hex，校验规则一致。
+func ConfigIDToHex(hexStr string) string {
+	return VisitorIDToHex(hexStr)
+}
+
+// IPToString 规范化 IP 文本（IPv4/IPv6）。输入非法时返回空字符串。
+func IPToString(ipStr string) string {
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
-		return nil, fmt.Errorf("invalid IP address: %s", ipStr)
-	}
-	// Try IPv4 first (4 bytes)
-	if ip4 := ip.To4(); ip4 != nil {
-		return ip4, nil
-	}
-	// Fall back to IPv6 (16 bytes)
-	return ip.To16(), nil
-}
-
-// IPToBinaryOrNil converts IP string to binary, returning nil on error.
-func IPToBinaryOrNil(ipStr string) []byte {
-	if ipStr == "" {
-		return nil
-	}
-	data, err := IPToBinary(ipStr)
-	if err != nil {
-		return nil
-	}
-	return data
-}
-
-// IPToHexOrNil converts IP string to hex string for StarRocks UNHEX() function.
-// Returns nil for empty input or errors.
-func IPToHexOrNil(ipStr string) interface{} {
-	if ipStr == "" {
-		return nil
-	}
-	data, err := IPToBinary(ipStr)
-	if err != nil {
-		return nil
-	}
-	return hex.EncodeToString(data)
-}
-
-// BinaryToIP converts binary IP data back to string representation.
-func BinaryToIP(data []byte) string {
-	if data == nil || len(data) == 0 {
 		return ""
 	}
-	ip := net.IP(data)
 	return ip.String()
+}
+
+// VisitorIDOrNil 返回可直接作为 SQL 参数的 visitor_id：非法输入绑定为 NULL 而非空串，
+// 避免把空串写进列里 —— 空串既过不了 hex 校验，也 JOIN 不上其他表。
+func VisitorIDOrNil(hexStr string) any {
+	return emptyToNil(VisitorIDToHex(hexStr))
+}
+
+// ConfigIDOrNil 返回可直接作为 SQL 参数的 config_id。
+func ConfigIDOrNil(hexStr string) any {
+	return emptyToNil(ConfigIDToHex(hexStr))
+}
+
+// IPToStringOrNil 返回可直接作为 SQL 参数的 location_ip。
+func IPToStringOrNil(ipStr string) any {
+	return emptyToNil(IPToString(ipStr))
+}
+
+func emptyToNil(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }

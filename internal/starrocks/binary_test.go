@@ -1,263 +1,83 @@
 package starrocks
 
-import (
-	"bytes"
-	"testing"
-)
+import "testing"
 
-func TestHexToBinary(t *testing.T) {
-	tests := []struct {
-		name    string
-		hex     string
-		want    []byte
-		wantErr bool
-	}{
-		{
-			name: "valid visitor ID",
-			hex:  "006497fb3925fb54",
-			want: []byte{0x00, 0x64, 0x97, 0xfb, 0x39, 0x25, 0xfb, 0x54},
-		},
-		{
-			name: "all zeros",
-			hex:  "0000000000000000",
-			want: []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
-		},
-		{
-			name: "all Fs",
-			hex:  "ffffffffffffffff",
-			want: []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
-		},
-		{
-			name: "mixed case",
-			hex:  "AbCd1234AbCd1234",
-			want: []byte{0xab, 0xcd, 0x12, 0x34, 0xab, 0xcd, 0x12, 0x34},
-		},
-		{
-			name:    "too short",
-			hex:     "006497fb3925fb5",
-			wantErr: true,
-		},
-		{
-			name:    "too long",
-			hex:     "006497fb3925fb540",
-			wantErr: true,
-		},
-		{
-			name:    "invalid hex chars",
-			hex:     "gggggggggggggggg",
-			wantErr: true,
-		},
-		{
-			name: "empty string",
-			hex:  "",
-			want: nil,
-		},
-	}
+// idvisitor / config_id 是 VARCHAR(16)，只接受 16 位 hex；非法输入必须落成 NULL 而不是空串，
+// 否则空串会混进 JOIN 键里。这几个用例钉住该契约。
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := HexToBinary(tt.hex)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("HexToBinary() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !bytes.Equal(got, tt.want) {
-				t.Errorf("HexToBinary() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestHexToBinaryOrNil(t *testing.T) {
-	// Valid input
-	got := HexToBinaryOrNil("006497fb3925fb54")
-	want := []byte{0x00, 0x64, 0x97, 0xfb, 0x39, 0x25, 0xfb, 0x54}
-	if !bytes.Equal(got, want) {
-		t.Errorf("HexToBinaryOrNil() = %v, want %v", got, want)
-	}
-
-	// Invalid input should return nil
-	got = HexToBinaryOrNil("invalid")
-	if got != nil {
-		t.Errorf("HexToBinaryOrNil(invalid) = %v, want nil", got)
-	}
-
-	// Empty string should return nil
-	got = HexToBinaryOrNil("")
-	if got != nil {
-		t.Errorf("HexToBinaryOrNil('') = %v, want nil", got)
-	}
-}
-
-func TestBinaryToHex(t *testing.T) {
+func TestVisitorIDToHex(t *testing.T) {
 	tests := []struct {
 		name string
-		data []byte
+		in   string
 		want string
 	}{
-		{
-			name: "valid binary",
-			data: []byte{0x00, 0x64, 0x97, 0xfb, 0x39, 0x25, 0xfb, 0x54},
-			want: "006497fb3925fb54",
-		},
-		{
-			name: "nil",
-			data: nil,
-			want: "",
-		},
-		{
-			name: "empty",
-			data: []byte{},
-			want: "",
-		},
+		{"小写转大写", "006497fb3925fb54", "006497FB3925FB54"},
+		{"已是大写则原样", "006497FB3925FB54", "006497FB3925FB54"},
+		{"空串", "", ""},
+		{"非 hex 字符", "006497fb3925fbZZ", ""},
+		{"太短", "006497fb", ""},
+		{"太长", "006497fb3925fb5400", ""},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := BinaryToHex(tt.data); got != tt.want {
-				t.Errorf("BinaryToHex() = %v, want %v", got, tt.want)
+			if got := VisitorIDToHex(tt.in); got != tt.want {
+				t.Errorf("VisitorIDToHex(%q) = %q, want %q", tt.in, got, tt.want)
 			}
 		})
 	}
 }
 
-func TestIPToBinary(t *testing.T) {
-	tests := []struct {
-		name    string
-		ip      string
-		want    []byte
-		wantErr bool
-	}{
-		{
-			name: "IPv4 localhost",
-			ip:   "127.0.0.1",
-			want: []byte{127, 0, 0, 1},
-		},
-		{
-			name: "IPv4 private",
-			ip:   "192.168.1.1",
-			want: []byte{192, 168, 1, 1},
-		},
-		{
-			name: "IPv4 public",
-			ip:   "8.8.8.8",
-			want: []byte{8, 8, 8, 8},
-		},
-		{
-			name: "IPv6 localhost",
-			ip:   "::1",
-			want: []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
-		},
-		{
-			name: "IPv6 Google DNS",
-			ip:   "2001:4860:4860::8888",
-			want: []byte{0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x88, 0x88},
-		},
-		{
-			name:    "invalid IP",
-			ip:      "not.an.ip.address",
-			wantErr: true,
-		},
-		{
-			name: "empty string",
-			ip:   "",
-			want: nil,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := IPToBinary(tt.ip)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("IPToBinary() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !bytes.Equal(got, tt.want) {
-				t.Errorf("IPToBinary() = %v, want %v", got, tt.want)
-			}
-		})
+func TestConfigIDToHexMatchesVisitorID(t *testing.T) {
+	// 两列同为 VARCHAR(16) hex，校验规则必须一致，否则同一次富化写出的
+	// visitor_id 与 config_id 会有一个变 NULL。
+	for _, in := range []string{"006497fb3925fb54", "", "zzzz", "006497fb"} {
+		if got, want := ConfigIDToHex(in), VisitorIDToHex(in); got != want {
+			t.Errorf("ConfigIDToHex(%q) = %q, 与 VisitorIDToHex 的 %q 不一致", in, got, want)
+		}
 	}
 }
 
-func TestIPToBinaryOrNil(t *testing.T) {
-	// Valid IPv4
-	got := IPToBinaryOrNil("192.168.1.1")
-	want := []byte{192, 168, 1, 1}
-	if !bytes.Equal(got, want) {
-		t.Errorf("IPToBinaryOrNil(192.168.1.1) = %v, want %v", got, want)
-	}
-
-	// Invalid IP should return nil
-	got = IPToBinaryOrNil("invalid")
-	if got != nil {
-		t.Errorf("IPToBinaryOrNil(invalid) = %v, want nil", got)
-	}
-
-	// Empty string should return nil
-	got = IPToBinaryOrNil("")
-	if got != nil {
-		t.Errorf("IPToBinaryOrNil('') = %v, want nil", got)
-	}
-}
-
-func TestBinaryToIP(t *testing.T) {
+func TestIPToString(t *testing.T) {
 	tests := []struct {
 		name string
-		data []byte
+		in   string
 		want string
 	}{
-		{
-			name: "IPv4",
-			data: []byte{192, 168, 1, 1},
-			want: "192.168.1.1",
-		},
-		{
-			name: "IPv6 localhost",
-			data: []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
-			want: "::1",
-		},
-		{
-			name: "nil",
-			data: nil,
-			want: "",
-		},
-		{
-			name: "empty",
-			data: []byte{},
-			want: "",
-		},
+		{"IPv4", "192.168.1.1", "192.168.1.1"},
+		{"IPv6 规范化", "2001:0DB8:0000:0000:0000:0000:0000:0001", "2001:db8::1"},
+		{"空串", "", ""},
+		{"非法", "not-an-ip", ""},
+		{"越界八位组", "256.1.1.1", ""},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := BinaryToIP(tt.data); got != tt.want {
-				t.Errorf("BinaryToIP() = %v, want %v", got, tt.want)
+			if got := IPToString(tt.in); got != tt.want {
+				t.Errorf("IPToString(%q) = %q, want %q", tt.in, got, tt.want)
 			}
 		})
 	}
 }
 
-// TestRoundTrip verifies that conversion is reversible
-func TestRoundTrip(t *testing.T) {
-	// Hex round trip
-	originalHex := "006497fb3925fb54"
-	binary, err := HexToBinary(originalHex)
-	if err != nil {
-		t.Fatalf("HexToBinary failed: %v", err)
+func TestOrNilBindsNullNotEmptyString(t *testing.T) {
+	tests := []struct {
+		name string
+		got  any
+		want any
+	}{
+		{"合法 visitor_id", VisitorIDOrNil("006497fb3925fb54"), "006497FB3925FB54"},
+		{"非法 visitor_id", VisitorIDOrNil("nope"), nil},
+		{"空 visitor_id", VisitorIDOrNil(""), nil},
+		{"合法 config_id", ConfigIDOrNil("006497fb3925fb54"), "006497FB3925FB54"},
+		{"非法 config_id", ConfigIDOrNil("nope"), nil},
+		{"合法 IP", IPToStringOrNil("192.168.1.1"), "192.168.1.1"},
+		{"非法 IP", IPToStringOrNil("nope"), nil},
+		{"空 IP", IPToStringOrNil(""), nil},
 	}
-	resultHex := BinaryToHex(binary)
-	if resultHex != originalHex {
-		t.Errorf("Hex round trip failed: %s -> %s", originalHex, resultHex)
-	}
-
-	// IP round trip - IPv4
-	originalIP := "192.168.1.1"
-	ipBinary, err := IPToBinary(originalIP)
-	if err != nil {
-		t.Fatalf("IPToBinary failed: %v", err)
-	}
-	resultIP := BinaryToIP(ipBinary)
-	if resultIP != originalIP {
-		t.Errorf("IP round trip failed: %s -> %s", originalIP, resultIP)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.got != tt.want {
+				t.Errorf("got %#v, want %#v", tt.got, tt.want)
+			}
+		})
 	}
 }

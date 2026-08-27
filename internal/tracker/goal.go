@@ -54,7 +54,7 @@ func (m *goalManager) ProcessGoals(ctx context.Context, req *ParsedRequest, visi
 	}
 
 	// 2. Check for ecommerce conversion
-	if req.EcommerceID != "" {
+	if isEcommerceOrderID(req.EcommerceID) {
 		ecomResult, err := m.processEcommerce(ctx, req, visit)
 		if err != nil {
 			return nil, err
@@ -267,7 +267,7 @@ func (m *goalManager) processEcommerce(ctx context.Context, req *ParsedRequest, 
 // parseEcommerceItems parses the ec_items JSON parameter.
 // Format: [["sku","name","category",price,quantity], ...]
 func (m *goalManager) parseEcommerceItems(req *ParsedRequest, visit *domain.Visit) ([]*domain.ConversionItem, error) {
-	var rawItems [][]interface{}
+	var rawItems [][]any
 	if err := json.Unmarshal([]byte(req.EcommerceItems), &rawItems); err != nil {
 		return nil, err
 	}
@@ -302,7 +302,7 @@ func (m *goalManager) parseEcommerceItems(req *ParsedRequest, visit *domain.Visi
 			switch cat := raw[2].(type) {
 			case string:
 				item.Category = cat
-			case []interface{}:
+			case []any:
 				if len(cat) > 0 {
 					if c, ok := cat[0].(string); ok {
 						item.Category = c

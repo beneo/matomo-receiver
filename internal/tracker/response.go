@@ -81,14 +81,19 @@ func (r *responseBuilder) BuildCORSPreflight() *Response {
 }
 
 // BuildBulkResponse builds response for bulk tracking.
-func (r *responseBuilder) BuildBulkResponse(tracked, invalid int, sendImage bool, isCORS bool) *Response {
-	if sendImage || (tracked > 0 && invalid == 0) {
-		// Return pixel or 204 for successful bulk
-		return r.BuildSuccess(sendImage, isCORS)
+func (r *responseBuilder) BuildBulkResponse(
+	tracked, invalid int,
+	invalidIndices []int,
+	sendImage bool,
+	isCORS bool,
+) *Response {
+	if !sendImage {
+		return r.BuildSuccess(false, isCORS)
 	}
 
-	// Return JSON status for bulk with partial failures
-	bulkResp := dto.NewBulkSuccess(tracked, invalid)
+	// BulkTracking returns a JSON count response by default. The send_image=0
+	// no-response branch is handled separately from Single's pixel behavior.
+	bulkResp := dto.NewBulkSuccess(tracked, invalid, invalidIndices)
 	body, _ := json.Marshal(bulkResp)
 
 	resp := dto.NewTrackerResponse(200)
@@ -111,6 +116,31 @@ func (r *responseBuilder) BuildBulkResponse(tracked, invalid int, sendImage bool
 // BuildQueueFullError builds 503 response when queue is full.
 func (r *responseBuilder) BuildQueueFullError(requestID string) *Response {
 	resp := dto.ErrorJSON(503, "ingest queue full", requestID)
+	resp.Headers["Retry-After"] = "1"
+
+	return &Response{
+		StatusCode:  resp.StatusCode,
+		ContentType: resp.ContentType,
+		Body:        resp.Body,
+		Headers:     resp.Headers,
+	}
+}
+
+// BuildRequestTooLargeError reports a deterministic atomic-admission failure.
+func (r *responseBuilder) BuildRequestTooLargeError(requestID string) *Response {
+	resp := dto.ErrorJSON(413, "tracking request exceeds ingest queue capacity", requestID)
+	return &Response{
+		StatusCode:  resp.StatusCode,
+		ContentType: resp.ContentType,
+		Body:        resp.Body,
+		Headers:     resp.Headers,
+	}
+}
+
+// BuildServiceUnavailableError reports a temporary intake fact-source failure.
+func (r *responseBuilder) BuildServiceUnavailableError(requestID string) *Response {
+	resp := dto.ErrorJSON(503, "intake validation unavailable", requestID)
+	resp.Headers["Retry-After"] = "1"
 
 	return &Response{
 		StatusCode:  resp.StatusCode,

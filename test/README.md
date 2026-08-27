@@ -26,9 +26,9 @@
 
 ## 前置要求
 
-1. **Redis** 运行在 `localhost:6379`
-2. **StarRocks** 运行在 `127.0.0.1:9030`，数据库名为 `matomo`
-3. **Matomo Receiver 服务器** 运行在 `http://localhost:8080`
+1. `REDIS_TEST_ADDR` 指向隔离 Redis，`REDIS_TEST_DB` 必须是大于 0 的专用 DB；测试只执行 `FLUSHDB`
+2. `STARROCKS_TEST_DSN` 指向名称以 `matomo_receiver_test_` 开头的隔离数据库
+3. `MATOMO_RECEIVER_TEST_SERVER_URL` 指向使用上述同一组隔离存储的 Receiver
 
 ## 运行测试
 
@@ -43,16 +43,16 @@
 
 ```bash
 # 运行所有测试
-go test -v ./test
+go test -tags=integration -v ./test
 
 # 只运行单元测试（跳过集成测试）
-go test -v -short ./test
+go test -v ./test
 
 # 运行特定测试
-go test -v ./test -run TestMultiTableEnrichedFields
+go test -tags=integration -v ./test -run TestMultiTableEnrichedFields
 
 # 运行特定子测试
-go test -v ./test -run TestMultiTableEnrichedFields/插件检测字段
+go test -tags=integration -v ./test -run TestMultiTableEnrichedFields/插件检测字段
 ```
 
 ## 测试场景
@@ -67,9 +67,9 @@ go test -v ./test -run TestMultiTableEnrichedFields/插件检测字段
 
 ## 测试数据清理
 
-测试会自动在每个子测试前清理数据：
-- 清空 Redis 所有数据
-- 清空 StarRocks 表：`log_visit`, `log_action`, `log_link_visit_action`, `log_conversion`
+这些测试带 `integration` build tag，默认 `go test ./...` 不会执行。显式运行后，测试会在每个子测试前执行破坏性清理：
+- 清空 `REDIS_TEST_DB` 指定的 Redis 逻辑库
+- 清空 `STARROCKS_TEST_DSN` 隔离库中的 `log_visit`, `log_action`, `log_link_visit_action`, `log_conversion`
 
 ## 已知问题
 

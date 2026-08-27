@@ -191,14 +191,14 @@ func (e *Event) Columns() []string {
 }
 
 // Values returns values aligned with Columns().
-func (e *Event) Values() []interface{} {
-	var custom interface{}
+func (e *Event) Values() []any {
+	var custom any
 	if len(e.CustomVars) > 0 {
 		if b, err := json.Marshal(e.CustomVars); err == nil {
 			custom = string(b)
 		}
 	}
-	return []interface{}{
+	return []any{
 		e.EventID,
 		e.SiteID,
 		e.EventType,
@@ -255,7 +255,7 @@ func (e *Event) IsSearch() bool {
 
 // HasEcommerce returns true if this event has ecommerce data.
 func (e *Event) HasEcommerce() bool {
-	return e.EcommerceID != ""
+	return e.EcommerceID != "" && e.EcommerceID != "0"
 }
 
 // HasGoal returns true if this event has a goal conversion.

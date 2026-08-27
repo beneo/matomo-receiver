@@ -47,41 +47,51 @@ package tracker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/cloudwego/hertz/pkg/common/hlog"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/beneo/matomo-receiver/internal/ingest"
 	"github.com/beneo/matomo-receiver/internal/model"
 	"github.com/beneo/matomo-receiver/internal/obs"
-	"github.com/beneo/matomo-receiver/internal/tracker/domain"
+	"github.com/beneo/matomo-receiver/internal/tracker/dto"
+)
+
+var (
+	errHitExcluded       = errors.New("hit excluded")
+	errIntakeUnavailable = errors.New("intake validation unavailable")
 )
 
 // Config holds tracker configuration and dependencies.
 type Config struct {
-	Batcher             *ingest.Batcher
-	DefaultSendImage    bool
-	BacktrackWindow     time.Duration    // Max allowed backtrack time (default 4 hours)
-	SiteCache           SiteCache        // Optional: site config cache (nil = allow all)
-	ExclusionChecker    ExclusionChecker // Optional: exclusion checker (nil = no exclusions)
-	EnableExclusions    bool             // Enable exclusion checking
-	VisitManager        VisitManager     // Optional: visit session manager (nil = noop)
-	EnableVisitManager  bool             // Enable visit management
+	Batcher            *ingest.Batcher
+	DefaultSendImage   bool
+	BacktrackWindow    time.Duration    // Max allowed backtrack time (default 4 hours)
+	SiteCache          SiteCache        // Optional: site config cache (nil = allow all)
+	ExclusionChecker   ExclusionChecker // Optional: exclusion checker (nil = no exclusions)
+	EnableExclusions   bool             // Enable exclusion checking
+	VisitManager       VisitManager     // Optional: visit session manager (nil = noop)
+	EnableVisitManager bool             // Enable visit management
 	// ActionManager 已删除: Action 管理统一由 Sink 层的 MultiTableSink.collectAllActionsBatch 处理
-	Authenticator       Authenticator    // Optional: token authenticator (nil = noop)
-	EnableAuth          bool             // Enable authentication
-	GoalManager         GoalManager      // Optional: goal/conversion manager (nil = noop)
-	EnableGoals         bool             // Enable goal tracking
-	MaintenanceMode     bool             // Return 503 for all requests when true
+	Authenticator   Authenticator // Optional: token authenticator (nil = noop)
+	EnableAuth      bool          // Enable authentication
+	GoalManager     GoalManager   // Optional: goal/conversion manager (nil = noop)
+	EnableGoals     bool          // Enable goal tracking
+	OrderGuard      *OrderGuard   // Source-backed ecommerce order uniqueness
+	MaintenanceMode bool          // Return 503 for all requests when true
 	// Security settings
-	RequireAuthForIP    bool // Require auth for cip parameter (default true)
-	RequireAuthForTime  bool // Require auth for backdating cdt (default true)
-	RequireAuthForCID   bool // Require auth for visitor ID override (default false)
+	RequireAuthForIP   bool // Require auth for cip parameter (default true)
+	RequireAuthForTime bool // Require auth for backdating cdt (default true)
+	RequireAuthForCID  bool // Require auth for visitor ID override (default false)
 	// IP processing
 	IPConfig *IPConfig // IP anonymization and trusted proxy config
 	// URL normalization
@@ -94,29 +104,30 @@ type Config struct {
 
 // trackerImpl implements the Tracker interface.
 type trackerImpl struct {
-	batcher             *ingest.Batcher
-	responseBuilder     ResponseBuilder
-	requestParser       RequestParser
-	bulkHandler         *BulkHandler
-	siteCache           SiteCache
-	exclusionChecker    ExclusionChecker
-	visitManager        VisitManager
+	batcher          *ingest.Batcher
+	responseBuilder  ResponseBuilder
+	requestParser    RequestParser
+	bulkHandler      *BulkHandler
+	siteCache        SiteCache
+	exclusionChecker ExclusionChecker
+	visitManager     VisitManager
 	// actionManager 已删除: Action 管理由 Sink 负责
-	authenticator       Authenticator
-	authValidator       *AuthValidator // Validates cip/cdt/cid override permissions
-	goalManager         GoalManager
-	ipProcessor         *IPProcessor   // IP anonymization and trusted proxy handling
-	urlNormalizer       *URLNormalizer // URL normalization
-	deviceDetector      DeviceDetectorInterface
-	geoIPLookup         GeoIPLookup
-	referrerParser      ReferrerParser
-	defaultSendImage    bool
-	enableExclusions    bool
-	enableVisitManager  bool
+	authenticator      Authenticator
+	authValidator      *AuthValidator // Validates cip/cdt/cid override permissions
+	goalManager        GoalManager
+	orderGuard         *OrderGuard
+	ipProcessor        *IPProcessor   // IP anonymization and trusted proxy handling
+	urlNormalizer      *URLNormalizer // URL normalization
+	deviceDetector     DeviceDetectorInterface
+	geoIPLookup        GeoIPLookup
+	referrerParser     ReferrerParser
+	defaultSendImage   bool
+	enableExclusions   bool
+	enableVisitManager bool
 	// enableActionManager 已删除
-	enableAuth          bool
-	enableGoals         bool
-	maintenanceMode     bool
+	enableAuth      bool
+	enableGoals     bool
+	maintenanceMode bool
 }
 
 // New creates a new Tracker instance.
@@ -195,32 +206,43 @@ func New(cfg Config) Tracker {
 	if referrerParser == nil {
 		referrerParser = &NoopReferrerParser{}
 	}
-
-	return &trackerImpl{
-		batcher:             cfg.Batcher,
-		responseBuilder:     NewResponseBuilder(cfg.DefaultSendImage),
-		requestParser:       parser,
-		bulkHandler:         NewBulkHandler(parser, cfg.DefaultSendImage),
-		siteCache:           siteCache,
-		exclusionChecker:    exclusionChecker,
-		visitManager:        visitManager,
-		// actionManager 已删除
-		authenticator:       authenticator,
-		authValidator:       authValidator,
-		goalManager:         goalManager,
-		ipProcessor:         ipProcessor,
-		urlNormalizer:       urlNormalizer,
-		deviceDetector:      deviceDetector,
-		geoIPLookup:         geoIPLookup,
-		referrerParser:      referrerParser,
-		defaultSendImage:    cfg.DefaultSendImage,
-		enableExclusions:    cfg.EnableExclusions,
-		enableVisitManager:  cfg.EnableVisitManager,
-		// enableActionManager 已删除
-		enableAuth:          cfg.EnableAuth,
-		enableGoals:         cfg.EnableGoals,
-		maintenanceMode:     cfg.MaintenanceMode,
+	if cfg.Batcher != nil {
+		cfg.Batcher.SetEnricher(NewEventEnricher(deviceDetector, geoIPLookup, referrerParser))
 	}
+
+	bulkHandler := NewBulkHandler(parser, cfg.DefaultSendImage)
+
+	t := &trackerImpl{
+		batcher:          cfg.Batcher,
+		responseBuilder:  NewResponseBuilder(cfg.DefaultSendImage),
+		requestParser:    parser,
+		bulkHandler:      bulkHandler,
+		siteCache:        siteCache,
+		exclusionChecker: exclusionChecker,
+		visitManager:     visitManager,
+		// actionManager 已删除
+		authenticator:      authenticator,
+		authValidator:      authValidator,
+		goalManager:        goalManager,
+		orderGuard:         cfg.OrderGuard,
+		ipProcessor:        ipProcessor,
+		urlNormalizer:      urlNormalizer,
+		deviceDetector:     deviceDetector,
+		geoIPLookup:        geoIPLookup,
+		referrerParser:     referrerParser,
+		defaultSendImage:   cfg.DefaultSendImage,
+		enableExclusions:   cfg.EnableExclusions,
+		enableVisitManager: cfg.EnableVisitManager,
+		// enableActionManager 已删除
+		enableAuth:      cfg.EnableAuth,
+		enableGoals:     cfg.EnableGoals,
+		maintenanceMode: cfg.MaintenanceMode,
+	}
+
+	// Bulk only unpacks requests; every child uses the same intake path as Single.
+	bulkHandler.SetHitProcessor(t.processHit)
+
+	return t
 }
 
 // Handle processes a tracking request and returns the response.
@@ -261,38 +283,105 @@ func (t *trackerImpl) Handle(ctx context.Context, req *RequestMeta) (*Response, 
 	var sendImage bool
 	var err error
 	var requestID string
+	var bulkTracked int
+	var bulkInvalid int
+	var bulkInvalidIndices []int
+	var singleExcluded bool
 
 	if IsBulkRequest(req) {
 		mode = "bulk"
-		events, sendImage, requestID, err = t.handleBulk(ctx, req)
+		events, bulkTracked, bulkInvalid, bulkInvalidIndices, sendImage, requestID, err = t.handleBulk(ctx, req)
 	} else {
 		var evt model.Event
 		evt, sendImage, requestID, err = t.handleSingle(ctx, req)
 		if err == nil {
 			events = append(events, evt)
+		} else if errors.Is(err, errHitExcluded) {
+			err = nil
+			singleExcluded = true
 		}
 	}
 
 	if err != nil {
+		if mode == "single" {
+			result := "invalid"
+			if errors.Is(err, errIntakeUnavailable) {
+				result = "rejected"
+			}
+			obs.ObserveIntakeHits(mode, result, 1)
+		}
 		obs.ObserveRequest(mode, false, time.Since(start))
+		if errors.Is(err, errIntakeUnavailable) {
+			return t.responseBuilder.(*responseBuilder).BuildServiceUnavailableError(requestID), nil
+		}
 		return t.responseBuilder.BuildError(err, 400, requestID), nil
 	}
 
-	// Submit events to batcher
-	for _, evt := range events {
-		if sErr := t.batcher.Submit(ctx, evt); sErr != nil {
-			obs.ObserveRequest(mode, false, time.Since(start))
-			if errors.Is(sErr, ingest.ErrQueueFull) {
-				return t.responseBuilder.(*responseBuilder).BuildQueueFullError(requestID), nil
-			}
-			return t.responseBuilder.BuildError(fmt.Errorf("internal enqueue failed"), 500, requestID), nil
+	if mode == "bulk" {
+		obs.ObserveIntakeHits(mode, "invalid", bulkInvalid)
+		obs.ObserveIntakeHits(mode, "excluded", bulkTracked-len(events))
+	} else if singleExcluded {
+		obs.ObserveIntakeHits(mode, "excluded", 1)
+	}
+
+	// Enqueue all valid hits from one HTTP request atomically.
+	admissionStarted := time.Now()
+	if sErr := t.batcher.Enqueue(ctx, events); sErr != nil {
+		obs.ObserveQueueAdmission(mode, queueAdmissionMetricResult(sErr), time.Since(admissionStarted))
+		t.releaseOrderReservations(events)
+		obs.ObserveIntakeHits(mode, "rejected", len(events))
+		obs.ObserveRequest(mode, false, time.Since(start))
+		if errors.Is(sErr, ingest.ErrRequestTooLarge) {
+			return t.responseBuilder.(*responseBuilder).BuildRequestTooLargeError(requestID), nil
 		}
+		if errors.Is(sErr, ingest.ErrQueueFull) {
+			return t.responseBuilder.(*responseBuilder).BuildQueueFullError(requestID), nil
+		}
+		return t.responseBuilder.BuildError(fmt.Errorf("internal enqueue failed"), 500, requestID), nil
 	}
 
 	success = true
+	obs.ObserveQueueAdmission(mode, "accepted", time.Since(admissionStarted))
+	obs.ObserveIntakeHits(mode, "accepted", len(events))
 	obs.ObserveRequest(mode, success, time.Since(start))
 
+	if mode == "bulk" {
+		return t.responseBuilder.(*responseBuilder).BuildBulkResponse(
+			bulkTracked,
+			bulkInvalid,
+			bulkInvalidIndices,
+			sendImage,
+			isCORS,
+		), nil
+	}
 	return t.responseBuilder.BuildSuccess(sendImage, isCORS), nil
+}
+
+func queueAdmissionMetricResult(err error) string {
+	switch {
+	case errors.Is(err, ingest.ErrRequestTooLarge):
+		return "too_large"
+	case errors.Is(err, ingest.ErrQueueFull):
+		return "full"
+	case errors.Is(err, ingest.ErrBatcherClosed):
+		return "closed"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "cancelled"
+	default:
+		return "error"
+	}
+}
+
+func (t *trackerImpl) releaseOrderReservations(events []model.Event) {
+	if t.orderGuard == nil {
+		return
+	}
+	for i := range events {
+		event := &events[i]
+		if event.GoalID != nil && *event.GoalID == 0 && event.HasEcommerceOrder() {
+			t.orderGuard.Release(OrderKey{SiteID: event.SiteID, OrderID: event.EcommerceID})
+		}
+	}
 }
 
 // handleSingle processes a single tracking request.
@@ -311,6 +400,13 @@ func (t *trackerImpl) handleSingle(ctx context.Context, req *RequestMeta) (model
 		sendImage = si != "0" && strings.ToLower(si) != "false"
 	}
 
+	evt, err := t.processHit(ctx, req)
+	return evt, sendImage, requestID, err
+}
+
+// processHit runs the shared Single/Bulk intake path for one hit.
+func (t *trackerImpl) processHit(ctx context.Context, req *RequestMeta) (model.Event, error) {
+
 	// Apply IP processing before parsing
 	// This extracts real client IP from X-Forwarded-For if behind trusted proxy
 	realIP, _ := t.ipProcessor.ProcessIP(req.RemoteIP, req.Headers)
@@ -319,7 +415,7 @@ func (t *trackerImpl) handleSingle(ctx context.Context, req *RequestMeta) (model
 	// Parse request
 	parsed, err := t.requestParser.Parse(ctx, req)
 	if err != nil {
-		return model.Event{}, sendImage, requestID, err
+		return model.Event{}, err
 	}
 
 	// Apply URL normalization
@@ -330,72 +426,75 @@ func (t *trackerImpl) handleSingle(ctx context.Context, req *RequestMeta) (model
 		parsed.Referer = t.urlNormalizer.Normalize(parsed.Referer)
 	}
 
-	// Enrich request with device detection, GeoIP, and referrer classification
-	t.enrichRequest(parsed)
-
 	// Handle authentication and security validation
 	var authResult *AuthResult
 	if t.enableAuth {
 		var err error
 		authResult, err = t.authenticator.Authenticate(ctx, parsed.TokenAuth, parsed.SiteID)
 		if err != nil {
-			return model.Event{}, sendImage, requestID, fmt.Errorf("authentication failed: %w", err)
-		}
-		if !authResult.IsValid && parsed.TokenAuth != "" {
-			return model.Event{}, sendImage, requestID, errors.New("invalid token_auth")
+			return model.Event{}, fmt.Errorf("%w: authentication failed: %v", errIntakeUnavailable, err)
 		}
 		parsed.IsAuthenticated = authResult.IsValid
 
 		// Validate sensitive parameter overrides (cip, cdt, cid)
 		// This is the critical security check missing from previous implementation
 		if err := t.authValidator.ValidateRequest(ctx, parsed, authResult); err != nil {
-			return model.Event{}, sendImage, requestID, err
+			return model.Event{}, err
 		}
 	} else {
 		// Even without auth enabled, create empty result for validation
 		authResult = &AuthResult{IsValid: false}
 		// Still validate - this will reject cip/cdt overrides if not authenticated
 		if err := t.authValidator.ValidateRequest(ctx, parsed, authResult); err != nil {
-			return model.Event{}, sendImage, requestID, err
+			return model.Event{}, err
 		}
 	}
 
-	// Check exclusions if enabled
+	// Site existence is source-backed intake validation, independent of whether
+	// exclusion rules are enabled. A nil site is a deterministic invalid hit;
+	// an error means validity cannot currently be decided.
+	site, err := t.siteCache.GetSite(ctx, parsed.SiteID)
+	if err != nil {
+		return model.Event{}, fmt.Errorf("%w: site lookup failed: %v", errIntakeUnavailable, err)
+	}
+	if site == nil {
+		return model.Event{}, fmt.Errorf("site %d not found", parsed.SiteID)
+	}
+
 	if t.enableExclusions {
-		// Get site config for exclusion rules
-		site, err := t.siteCache.GetSite(ctx, parsed.SiteID)
-		if err != nil {
-			// Site not found or error - could reject or allow
-			// For now, we allow (backward compat)
-		} else {
-			excluded, reason := t.exclusionChecker.ShouldExclude(ctx, parsed, site)
-			if excluded {
-				return model.Event{}, sendImage, requestID, errors.New("excluded: " + reason)
-			}
+		excluded, reason := t.exclusionChecker.ShouldExclude(ctx, parsed, site)
+		if excluded {
+			return model.Event{}, fmt.Errorf("%w: %s", errHitExcluded, reason)
 		}
 	}
 
-	// Handle visit management if enabled
-	var isNewVisit bool
-	var visit *domain.Visit
-	if t.enableVisitManager {
-		v, newVisit, err := t.visitManager.GetOrCreateVisit(ctx, parsed)
-		visit = v // Assign to outer variable for later use
+	if t.enableGoals && parsed.GoalID != nil && *parsed.GoalID > 0 {
+		goals, err := t.siteCache.GetGoals(ctx, parsed.SiteID)
 		if err != nil {
-			// Non-fatal, log and continue without visit data
-		} else {
-			isNewVisit = newVisit
-			// Populate parsed request with visit data
-			parsed.ForceNewVisit = parsed.ForceNewVisit || isNewVisit
+			return model.Event{}, fmt.Errorf("%w: goal lookup failed: %v", errIntakeUnavailable, err)
 		}
-
-		// Record for heuristic attribution if this is a new visit
-		// PHP: After creating visit, record it for future heuristic matching
-		if isNewVisit && visit != nil {
-			if err := t.visitManager.RecordHeuristicAttribution(ctx, visit); err != nil {
-				// Non-fatal, just log
-				// obs.Log("failed to record heuristic attribution", err)
+		found := false
+		for _, goal := range goals {
+			if goal != nil && !goal.Deleted && goal.IDGoal == *parsed.GoalID {
+				found = true
+				break
 			}
+		}
+		if !found {
+			return model.Event{}, fmt.Errorf("idGoal %d does not exist", *parsed.GoalID)
+		}
+	}
+
+	if parsed.GoalID != nil && *parsed.GoalID == 0 && isEcommerceOrderID(parsed.EcommerceID) {
+		if t.orderGuard == nil {
+			return model.Event{}, fmt.Errorf("%w: order fact source is not configured", errIntakeUnavailable)
+		}
+		key := OrderKey{SiteID: parsed.SiteID, OrderID: parsed.EcommerceID}
+		if err := t.orderGuard.Reserve(ctx, key); err != nil {
+			if errors.Is(err, ErrDuplicateOrder) {
+				return model.Event{}, fmt.Errorf("order %q already exists", parsed.EcommerceID)
+			}
+			return model.Event{}, fmt.Errorf("%w: order lookup failed: %v", errIntakeUnavailable, err)
 		}
 	}
 
@@ -409,17 +508,11 @@ func (t *trackerImpl) handleSingle(ctx context.Context, req *RequestMeta) (model
 
 	// Convert ParsedRequest to model.Event for backward compat with batcher
 	evt := parsedRequestToModelEvent(parsed)
-	evt.NewVisit = isNewVisit
-
-	// Pass visit ID to sink to avoid second GetOrCreate (prevents race condition)
-	if visit != nil {
-		evt.IDVisit = visit.IDVisit
-	}
 
 	// Action IDs 将由 Sink 在批处理时创建和填充
 	// 参考: internal/starrocks/multitable.go:collectAllActionsBatch
 
-	return evt, sendImage, requestID, nil
+	return evt, nil
 }
 
 // parsedRequestToModelEvent converts a ParsedRequest to model.Event for backward compatibility.
@@ -433,6 +526,7 @@ func parsedRequestToModelEvent(p *ParsedRequest) model.Event {
 		ActionName:        p.ActionName,
 		URL:               p.URL,
 		Referer:           p.Referer,
+		RefererURL:        p.RefererURL,
 		EventCategory:     p.EventCategory,
 		EventAction:       p.EventAction,
 		EventName:         p.EventName,
@@ -467,6 +561,7 @@ func parsedRequestToModelEvent(p *ParsedRequest) model.Event {
 		CustomVars:        p.CustomVars,
 		EventTime:         p.EventTime,
 		NewVisit:          p.ForceNewVisit,
+		IsPing:            p.IsPing,
 		PageviewID:        p.PageviewID,
 		// Device detection (enriched)
 		ConfigBrowserName:    p.ConfigBrowserName,
@@ -519,15 +614,181 @@ func parsedRequestToModelEvent(p *ParsedRequest) model.Event {
 }
 
 // handleBulk processes a bulk tracking request.
-func (t *trackerImpl) handleBulk(ctx context.Context, req *RequestMeta) ([]model.Event, bool, string, error) {
+func (t *trackerImpl) handleBulk(
+	ctx context.Context,
+	req *RequestMeta,
+) ([]model.Event, int, int, []int, bool, string, error) {
 	requestID := generateRequestID(req)
+	if err := t.prefetchBulkSites(ctx, req); err != nil {
+		return nil, 0, 0, nil, false, requestID,
+			fmt.Errorf("%w: site lookup failed: %v", errIntakeUnavailable, err)
+	}
+	if err := t.prefetchBulkAuth(ctx, req); err != nil {
+		return nil, 0, 0, nil, false, requestID,
+			fmt.Errorf("%w: authentication lookup failed: %v", errIntakeUnavailable, err)
+	}
+	if err := t.prefetchBulkGoals(ctx, req); err != nil {
+		return nil, 0, 0, nil, false, requestID,
+			fmt.Errorf("%w: goal lookup failed: %v", errIntakeUnavailable, err)
+	}
+	orderKeys, err := t.prefetchBulkOrders(ctx, req)
+	if err != nil {
+		return nil, 0, 0, nil, false, requestID,
+			fmt.Errorf("%w: order lookup failed: %v", errIntakeUnavailable, err)
+	}
+	if t.orderGuard != nil {
+		defer t.orderGuard.DiscardPrefetched(orderKeys)
+	}
 
 	result, err := t.bulkHandler.Process(ctx, req)
 	if err != nil {
-		return nil, false, requestID, err
+		if result != nil {
+			t.releaseOrderReservations(result.Events)
+		}
+		return nil, 0, 0, nil, false, requestID, err
 	}
 
-	return result.Events, result.SendImage, requestID, nil
+	var invalidIndices []int
+	if result.TokenAuth != "" {
+		authResult, authErr := t.authenticator.Authenticate(ctx, result.TokenAuth, 0)
+		if authErr == nil && authResult.IsValid && authResult.IsSuperUser {
+			invalidIndices = result.InvalidIndices
+		}
+	}
+
+	return result.Events, result.Tracked, result.Invalid, invalidIndices, result.SendImage, requestID, nil
+}
+
+func (t *trackerImpl) prefetchBulkSites(ctx context.Context, req *RequestMeta) error {
+	prefetcher, ok := t.siteCache.(SitePrefetcher)
+	if !ok {
+		return nil
+	}
+
+	var body dto.BulkRequest
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		return nil
+	}
+	unique := make(map[int64]struct{}, len(body.Requests))
+	for _, rawRequest := range body.Requests {
+		values, err := ParseBulkRequestString(rawRequest)
+		if err != nil {
+			continue
+		}
+		siteID, err := strconv.ParseInt(values.Get("idsite"), 10, 64)
+		if err == nil && siteID > 0 {
+			unique[siteID] = struct{}{}
+		}
+	}
+	siteIDs := make([]int64, 0, len(unique))
+	for siteID := range unique {
+		siteIDs = append(siteIDs, siteID)
+	}
+	slices.Sort(siteIDs)
+	return prefetcher.PrefetchSites(ctx, siteIDs)
+}
+
+func (t *trackerImpl) prefetchBulkAuth(ctx context.Context, req *RequestMeta) error {
+	prefetcher, ok := t.authenticator.(AuthPrefetcher)
+	if !ok {
+		return nil
+	}
+
+	var body dto.BulkRequest
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		return nil
+	}
+	queries := make([]AuthFactQuery, 0, len(body.Requests)+1)
+	if body.TokenAuth != "" {
+		queries = append(queries, AuthFactQuery{Token: body.TokenAuth, SiteID: 0})
+	}
+	for _, rawRequest := range body.Requests {
+		values, err := ParseBulkRequestString(rawRequest)
+		if err != nil {
+			continue
+		}
+		siteID, err := strconv.ParseInt(values.Get("idsite"), 10, 64)
+		if err != nil || siteID <= 0 {
+			continue
+		}
+		token := values.Get("token_auth")
+		if body.TokenAuth != "" {
+			token = body.TokenAuth
+		}
+		if token != "" {
+			queries = append(queries, AuthFactQuery{Token: token, SiteID: siteID})
+		}
+	}
+	return prefetcher.PrefetchAuth(ctx, queries)
+}
+
+func (t *trackerImpl) prefetchBulkGoals(ctx context.Context, req *RequestMeta) error {
+	if !t.enableGoals {
+		return nil
+	}
+	prefetcher, ok := t.siteCache.(GoalPrefetcher)
+	if !ok {
+		return nil
+	}
+
+	var body dto.BulkRequest
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		return nil
+	}
+	unique := make(map[int64]struct{}, len(body.Requests))
+	for _, rawRequest := range body.Requests {
+		values, err := ParseBulkRequestString(rawRequest)
+		if err != nil {
+			continue
+		}
+		goalID, err := strconv.Atoi(values.Get("idgoal"))
+		if err != nil || goalID <= 0 {
+			continue
+		}
+		siteID, err := strconv.ParseInt(values.Get("idsite"), 10, 64)
+		if err == nil && siteID > 0 {
+			unique[siteID] = struct{}{}
+		}
+	}
+	siteIDs := make([]int64, 0, len(unique))
+	for siteID := range unique {
+		siteIDs = append(siteIDs, siteID)
+	}
+	slices.Sort(siteIDs)
+	return prefetcher.PrefetchGoals(ctx, siteIDs)
+}
+
+func (t *trackerImpl) prefetchBulkOrders(ctx context.Context, req *RequestMeta) ([]OrderKey, error) {
+	var body dto.BulkRequest
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		return nil, nil
+	}
+	keys := make([]OrderKey, 0, len(body.Requests))
+	for _, rawRequest := range body.Requests {
+		values, err := ParseBulkRequestString(rawRequest)
+		if err != nil {
+			continue
+		}
+		goalID, err := strconv.Atoi(values.Get("idgoal"))
+		if err != nil || goalID != 0 {
+			continue
+		}
+		orderID := values.Get("ec_id")
+		if !isEcommerceOrderID(orderID) {
+			continue
+		}
+		siteID, err := strconv.ParseInt(values.Get("idsite"), 10, 64)
+		if err == nil && siteID > 0 {
+			keys = append(keys, OrderKey{SiteID: siteID, OrderID: orderID})
+		}
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if t.orderGuard == nil {
+		return keys, fmt.Errorf("order fact source is not configured")
+	}
+	return keys, t.orderGuard.Prefetch(ctx, keys)
 }
 
 // generateRequestID generates or extracts a request ID.
@@ -572,6 +833,10 @@ func (t *trackerImpl) enrichRequest(req *ParsedRequest) {
 			req.LocationCity = result.CityName
 			req.LocationLatitude = result.Latitude
 			req.LocationLongitude = result.Longitude
+		} else if err != nil {
+			// 查询失败通常是库缺失/损坏这类持续性故障，按请求量打 Info 会刷屏；
+			// 用 Debug 保留排障能力，故障本身应由 GeoIP 加载日志与指标暴露。
+			hlog.Debugf("geoip lookup failed: err=%v", err)
 		}
 	}
 

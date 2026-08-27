@@ -2,13 +2,17 @@ package cache
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 // VisitorProfile stores cross-session visitor data for historical tracking.
 // This enables calculation of fields like visitor_seconds_since_first, visitor_count_visits, etc.
 type VisitorProfile struct {
+	SiteID         int64      // Site ID (identity scope)
 	VisitorID      string     // Visitor ID (primary key)
 	FirstVisitTime time.Time  // First visit timestamp
 	LastVisitTime  time.Time  // Last visit timestamp
@@ -39,15 +43,24 @@ func NewVisitorProfileStore(redis *RedisClient) *VisitorProfileStore {
 	}
 }
 
+// NewVisitorProfileStoreWithClient creates a profile store from a raw client.
+// It mirrors the testable constructors for visit and action state.
+func NewVisitorProfileStoreWithClient(client *redis.Client) *VisitorProfileStore {
+	return &VisitorProfileStore{
+		redis: &RedisClient{client: client},
+		ttl:   393 * 24 * time.Hour,
+	}
+}
+
 // visitorProfileKey returns the Redis key for a visitor profile.
-func (s *VisitorProfileStore) visitorProfileKey(visitorID string) string {
-	return "vp:" + visitorID // Short prefix to save memory
+func (s *VisitorProfileStore) visitorProfileKey(siteID int64, visitorID string) string {
+	return fmt.Sprintf("vp:%d:%s", siteID, visitorID)
 }
 
 // Get retrieves a visitor profile from Redis.
 // Returns nil if the profile doesn't exist.
-func (s *VisitorProfileStore) Get(ctx context.Context, visitorID string) (*VisitorProfile, error) {
-	key := s.visitorProfileKey(visitorID)
+func (s *VisitorProfileStore) Get(ctx context.Context, siteID int64, visitorID string) (*VisitorProfile, error) {
+	key := s.visitorProfileKey(siteID, visitorID)
 
 	// HGETALL - single Redis call
 	data, err := s.redis.Client().HGetAll(ctx, key).Result()
@@ -58,14 +71,14 @@ func (s *VisitorProfileStore) Get(ctx context.Context, visitorID string) (*Visit
 		return nil, nil // Profile doesn't exist
 	}
 
-	return s.parseProfile(visitorID, data), nil
+	return s.parseProfile(siteID, visitorID, data), nil
 }
 
 // UpdateOnVisitStart updates visitor profile when a new visit starts.
 // Uses atomic operations to handle concurrent requests safely.
 // Returns the profile with OLD LastVisitTime (previous visit time) for visitor_seconds_since_last calculation.
-func (s *VisitorProfileStore) UpdateOnVisitStart(ctx context.Context, visitorID string, visitTime time.Time) (*VisitorProfile, error) {
-	key := s.visitorProfileKey(visitorID)
+func (s *VisitorProfileStore) UpdateOnVisitStart(ctx context.Context, siteID int64, visitorID string, visitTime time.Time) (*VisitorProfile, error) {
+	key := s.visitorProfileKey(siteID, visitorID)
 	timestamp := visitTime.Unix()
 
 	// CRITICAL: Read the OLD profile BEFORE updating to preserve previous visit time
@@ -75,7 +88,7 @@ func (s *VisitorProfileStore) UpdateOnVisitStart(ctx context.Context, visitorID 
 	}
 
 	// Parse old profile to capture previous visit time
-	oldProfile := s.parseProfile(visitorID, oldData)
+	oldProfile := s.parseProfile(siteID, visitorID, oldData)
 
 	// Pipeline for atomic operations - single round trip
 	pipe := s.redis.Client().Pipeline()
@@ -104,6 +117,7 @@ func (s *VisitorProfileStore) UpdateOnVisitStart(ctx context.Context, visitorID 
 	// Return profile with OLD LastVisitTime (which represents previous visit time)
 	// This is crucial for visitor_seconds_since_last calculation
 	return &VisitorProfile{
+		SiteID:         siteID,
 		VisitorID:      visitorID,
 		FirstVisitTime: oldProfile.FirstVisitTime,
 		LastVisitTime:  oldProfile.LastVisitTime, // OLD time (previous visit)
@@ -113,8 +127,8 @@ func (s *VisitorProfileStore) UpdateOnVisitStart(ctx context.Context, visitorID 
 }
 
 // UpdateOnEcommerceOrder updates visitor profile when an e-commerce order is placed.
-func (s *VisitorProfileStore) UpdateOnEcommerceOrder(ctx context.Context, visitorID string, orderTime time.Time) error {
-	key := s.visitorProfileKey(visitorID)
+func (s *VisitorProfileStore) UpdateOnEcommerceOrder(ctx context.Context, siteID int64, visitorID string, orderTime time.Time) error {
+	key := s.visitorProfileKey(siteID, visitorID)
 	timestamp := orderTime.Unix()
 
 	// Pipeline - single round trip
@@ -126,8 +140,9 @@ func (s *VisitorProfileStore) UpdateOnEcommerceOrder(ctx context.Context, visito
 }
 
 // parseProfile converts Redis hash data to VisitorProfile struct.
-func (s *VisitorProfileStore) parseProfile(visitorID string, data map[string]string) *VisitorProfile {
+func (s *VisitorProfileStore) parseProfile(siteID int64, visitorID string, data map[string]string) *VisitorProfile {
 	profile := &VisitorProfile{
+		SiteID:    siteID,
 		VisitorID: visitorID,
 	}
 
@@ -161,7 +176,7 @@ func (s *VisitorProfileStore) parseProfile(visitorID string, data map[string]str
 
 // Delete removes a visitor profile from Redis.
 // Useful for GDPR compliance (right to be forgotten).
-func (s *VisitorProfileStore) Delete(ctx context.Context, visitorID string) error {
-	key := s.visitorProfileKey(visitorID)
+func (s *VisitorProfileStore) Delete(ctx context.Context, siteID int64, visitorID string) error {
+	key := s.visitorProfileKey(siteID, visitorID)
 	return s.redis.Client().Del(ctx, key).Err()
 }

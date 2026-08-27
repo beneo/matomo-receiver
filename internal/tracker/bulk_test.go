@@ -102,10 +102,10 @@ func TestIsBulkRequest(t *testing.T) {
 			want:        true,
 		},
 		{
-			name:        "not json content type",
+			name:        "content type is ignored",
 			contentType: "text/html",
 			body:        `{"requests":["?idsite=1&rec=1"]}`,
-			want:        false,
+			want:        true,
 		},
 		{
 			name:        "empty body",
@@ -117,6 +117,36 @@ func TestIsBulkRequest(t *testing.T) {
 			name:        "no requests key",
 			contentType: "application/json",
 			body:        `{"data":"something"}`,
+			want:        false,
+		},
+		{
+			name:        "nested requests key is not bulk",
+			contentType: "application/json",
+			body:        `{"payload":{"requests":["?idsite=1&rec=1"]}}`,
+			want:        false,
+		},
+		{
+			name:        "requests string is not bulk",
+			contentType: "application/json",
+			body:        `{"requests":"?idsite=1&rec=1"}`,
+			want:        false,
+		},
+		{
+			name:        "empty requests array is not bulk",
+			contentType: "application/json",
+			body:        `{"requests":[]}`,
+			want:        false,
+		},
+		{
+			name:        "malformed JSON containing requests is not bulk",
+			contentType: "application/json",
+			body:        `{"requests":[`,
+			want:        false,
+		},
+		{
+			name:        "requests text inside another value is not bulk",
+			contentType: "application/json",
+			body:        `{"data":"the key is \\"requests\\""}`,
 			want:        false,
 		},
 		{
@@ -150,7 +180,7 @@ func TestBulkHandler_Process_PartialFailure(t *testing.T) {
 	now := time.Now()
 
 	// Mix of valid and invalid requests
-	body := map[string]interface{}{
+	body := map[string]any{
 		"requests": []string{
 			"?idsite=1&rec=1&url=https://example.com", // valid
 			"",                  // empty - should skip
@@ -193,7 +223,7 @@ func TestBulkHandler_Process_TokenAuthPropagation(t *testing.T) {
 	now := time.Now()
 
 	// Bulk request with top-level token_auth
-	body := map[string]interface{}{
+	body := map[string]any{
 		"requests": []string{
 			"?idsite=1&rec=1&url=https://example.com",
 			"?idsite=1&rec=1&url=https://example2.com&token_auth=request_token",
@@ -232,11 +262,11 @@ func TestBulkHandler_Process_SendImage(t *testing.T) {
 		wantSendImage    bool
 	}{
 		{
-			name:             "default false, no override",
+			name:             "Bulk responds by default regardless of Single default",
 			defaultSendImage: false,
 			bulkSendImage:    nil,
 			requestSendImage: "",
-			wantSendImage:    false,
+			wantSendImage:    true,
 		},
 		{
 			name:             "default true, no override",
@@ -279,7 +309,7 @@ func TestBulkHandler_Process_SendImage(t *testing.T) {
 				request += "&send_image=" + tt.requestSendImage
 			}
 
-			body := map[string]interface{}{
+			body := map[string]any{
 				"requests": []string{request},
 			}
 			if tt.bulkSendImage != nil {
@@ -308,14 +338,14 @@ func TestBulkHandler_Process_SendImage(t *testing.T) {
 	}
 }
 
-func TestBulkHandler_Process_SentAt(t *testing.T) {
+func TestBulkHandler_Process_IgnoresSentAt(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
 	handler := NewBulkHandler(parser, false)
 	ctx := context.Background()
 	serverTime := time.Date(2024, 1, 15, 10, 0, 0, 0, time.Local)
 	clientTime := "2024-01-15 09:55:00"
 
-	body := map[string]interface{}{
+	body := map[string]any{
 		"requests": []string{
 			"?idsite=1&rec=1&url=https://example.com",
 		},
@@ -341,10 +371,8 @@ func TestBulkHandler_Process_SentAt(t *testing.T) {
 		t.Fatalf("expected 1 event but got %d", len(result.Events))
 	}
 
-	// Event time should be based on sent_at, not server time
-	expectedTime, _ := time.ParseInLocation("2006-01-02 15:04:05", clientTime, time.Local)
-	if !result.Events[0].EventTime.Equal(expectedTime) {
-		t.Errorf("expected EventTime=%v but got %v", expectedTime, result.Events[0].EventTime)
+	if !result.Events[0].EventTime.Equal(serverTime) {
+		t.Errorf("expected EventTime=%v but got %v", serverTime, result.Events[0].EventTime)
 	}
 }
 
@@ -354,7 +382,7 @@ func TestBulkHandler_Process_EmptyRequests(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 
-	body := map[string]interface{}{
+	body := map[string]any{
 		"requests": []string{},
 	}
 	bodyBytes, _ := json.Marshal(body)
@@ -380,7 +408,7 @@ func TestBulkHandler_Process_AllInvalid(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 
-	body := map[string]interface{}{
+	body := map[string]any{
 		"requests": []string{
 			"",
 			"   ",
@@ -398,9 +426,12 @@ func TestBulkHandler_Process_AllInvalid(t *testing.T) {
 		ReceivedAt: now,
 	}
 
-	_, err := handler.Process(ctx, req)
-	if err == nil {
-		t.Error("expected error when all requests are invalid but got nil")
+	result, err := handler.Process(ctx, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Tracked != 0 || result.Invalid != 3 {
+		t.Fatalf("tracked=%d invalid=%d, want tracked=0 invalid=3", result.Tracked, result.Invalid)
 	}
 }
 

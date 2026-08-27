@@ -2,7 +2,6 @@ package cache
 
 import (
 	"context"
-	"hash/crc32"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -222,9 +221,9 @@ func TestGetOrCreateBatchPipelined_EmptyNames(t *testing.T) {
 	ctx := context.Background()
 
 	actions := []ActionRequest{
-		{Name: "", Type: ActionTypeURL},           // 空名称，应该被忽略
+		{Name: "", Type: ActionTypeURL}, // 空名称，应该被忽略
 		{Name: "https://example.com", Type: ActionTypeURL},
-		{Name: "", Type: ActionTypePageTitle},     // 空名称，应该被忽略
+		{Name: "", Type: ActionTypePageTitle}, // 空名称，应该被忽略
 	}
 
 	result, newEntries, err := cache.GetOrCreateBatchPipelined(ctx, actions)
@@ -278,6 +277,77 @@ func TestGetOrCreateBatchPipelined_SameNameDifferentType(t *testing.T) {
 			t.Errorf("duplicate ID found: %d", entry.ID)
 		}
 		ids[entry.ID] = true
+	}
+}
+
+func TestResolveBatchPipelinedDoesNotReadLegacyHashTypeKey(t *testing.T) {
+	client, cleanup := setupTestRedis(t)
+	defer cleanup()
+
+	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
+	const name = "legacy-key-must-not-be-trusted"
+	legacyKey := actionKey(hashAction(name), ActionTypePageTitle)
+	if err := client.Set(t.Context(), legacyKey, "42", DefaultActionTTL).Err(); err != nil {
+		t.Fatalf("seed legacy key: %v", err)
+	}
+
+	result, newEntries, err := cache.ResolveBatchPipelined(t.Context(), []ActionRequest{{
+		Name: name,
+		Type: ActionTypePageTitle,
+	}})
+	if err != nil {
+		t.Fatalf("ResolveBatchPipelined: %v", err)
+	}
+	entry := result[name+":4"]
+	if entry == nil {
+		t.Fatal("resolved action is missing")
+	}
+	if entry.ID == 42 {
+		t.Fatal("legacy hash+type cache key was trusted as complete Action identity")
+	}
+	if len(newEntries) != 1 {
+		t.Fatalf("new entries = %d, want 1 after ignoring legacy key", len(newEntries))
+	}
+}
+
+func TestResolveBatchPipelinedSeparatesCRC32Collisions(t *testing.T) {
+	client, cleanup := setupTestRedis(t)
+	defer cleanup()
+
+	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
+	const firstName = "7Weg4rTyFHpb0I"
+	const secondName = "P5rP2Uln84hker"
+	if hashAction(firstName) != hashAction(secondName) {
+		t.Fatal("test fixture no longer forms a CRC32 collision")
+	}
+
+	first, firstNew, err := cache.ResolveBatchPipelined(t.Context(), []ActionRequest{{
+		Name: firstName,
+		Type: ActionTypePageTitle,
+	}})
+	if err != nil || len(firstNew) != 1 {
+		t.Fatalf("resolve first collision entry: new=%d err=%v", len(firstNew), err)
+	}
+	if err := cache.PublishBatch(t.Context(), firstNew); err != nil {
+		t.Fatalf("publish first collision entry: %v", err)
+	}
+	second, secondNew, err := cache.ResolveBatchPipelined(t.Context(), []ActionRequest{{
+		Name: secondName,
+		Type: ActionTypePageTitle,
+	}})
+	if err != nil {
+		t.Fatalf("resolve second collision entry: %v", err)
+	}
+	firstEntry := first[firstName+":4"]
+	secondEntry := second[secondName+":4"]
+	if firstEntry == nil || secondEntry == nil {
+		t.Fatalf("collision entries missing: first=%+v second=%+v", firstEntry, secondEntry)
+	}
+	if firstEntry.ID == secondEntry.ID {
+		t.Fatalf("CRC32 collision reused Action ID %d for two complete identities", firstEntry.ID)
+	}
+	if len(secondNew) != 1 {
+		t.Fatalf("second collision new entries = %d, want 1", len(secondNew))
 	}
 }
 
@@ -684,10 +754,6 @@ func TestGetOrCreateBatchPipelined_URLNormalizationCacheHit(t *testing.T) {
 }
 
 func TestHashAction_MatchesPHPCRC32(t *testing.T) {
-	// PHP's crc32() returns a signed 32-bit integer
-	// Go's crc32.ChecksumIEEE returns uint32
-	// We need to convert to signed int32 to match PHP behavior
-
 	tests := []struct {
 		input        string
 		expectedHash int64
@@ -700,8 +766,13 @@ func TestHashAction_MatchesPHPCRC32(t *testing.T) {
 		},
 		{
 			input:        "example.com/page",
-			expectedHash: int64(int32(crc32.ChecksumIEEE([]byte("example.com/page")))),
+			expectedHash: 3693976743,
 			description:  "Generic URL path",
+		},
+		{
+			input:        "test",
+			expectedHash: 3632233996,
+			description:  "Unsigned MySQL and StarRocks CRC32 range",
 		},
 		{
 			input:        "",

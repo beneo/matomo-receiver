@@ -7,4 +7,3 @@ func TestMatomoJSEmbedded(t *testing.T) {
 		t.Fatal("MatomoJS should not be empty")
 	}
 }
-

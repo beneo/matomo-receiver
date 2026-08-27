@@ -22,6 +22,7 @@
 package errors
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 )
@@ -43,19 +44,27 @@ const (
 
 // Error 统一错误类型
 type Error struct {
-	Code      string // 错误码
-	Message   string // 用户友好的错误消息
-	Cause     error  // 原始错误
-	Retryable bool   // 是否可重试
-	Context   map[string]interface{} // 附加上下文
+	Code      string         // 错误码
+	Message   string         // 用户友好的错误消息
+	Cause     error          // 原始错误
+	Retryable bool           // 是否可重试
+	Context   map[string]any // 附加上下文
 }
 
 // Error 实现 error 接口
 func (e *Error) Error() string {
+	message := fmt.Sprintf("[%s] %s", e.Code, e.Message)
 	if e.Cause != nil {
-		return fmt.Sprintf("[%s] %s: %v", e.Code, e.Message, e.Cause)
+		message = fmt.Sprintf("%s: %v", message, e.Cause)
 	}
-	return fmt.Sprintf("[%s] %s", e.Code, e.Message)
+	if len(e.Context) == 0 {
+		return message
+	}
+	encoded, err := json.Marshal(e.Context)
+	if err != nil {
+		return message + " context=<unserializable>"
+	}
+	return message + " context=" + string(encoded)
 }
 
 // Unwrap 支持 errors.Unwrap
@@ -73,9 +82,9 @@ func (e *Error) Is(target error) bool {
 }
 
 // WithContext 添加上下文信息
-func (e *Error) WithContext(key string, value interface{}) *Error {
+func (e *Error) WithContext(key string, value any) *Error {
 	if e.Context == nil {
-		e.Context = make(map[string]interface{})
+		e.Context = make(map[string]any)
 	}
 	e.Context[key] = value
 	return e
@@ -127,7 +136,7 @@ func GetCode(err error) string {
 }
 
 // GetContext 获取错误上下文
-func GetContext(err error) map[string]interface{} {
+func GetContext(err error) map[string]any {
 	var e *Error
 	if errors.As(err, &e) {
 		return e.Context
@@ -178,8 +187,8 @@ var (
 
 // 限流错误
 var (
-	ErrQueueFull  = &Error{Code: CodeRateLimit, Message: "queue is full", Retryable: true}
-	ErrRateLimit  = &Error{Code: CodeRateLimit, Message: "rate limit exceeded", Retryable: true}
+	ErrQueueFull = &Error{Code: CodeRateLimit, Message: "queue is full", Retryable: true}
+	ErrRateLimit = &Error{Code: CodeRateLimit, Message: "rate limit exceeded", Retryable: true}
 )
 
 // =============================================================================
@@ -189,8 +198,8 @@ var (
 // HandleBatchError 处理批处理错误
 // 返回应该重试的事件和应该丢弃的事件
 type BatchErrorHandler struct {
-	RetryEvents   []interface{}
-	DiscardEvents []interface{}
+	RetryEvents   []any
+	DiscardEvents []any
 	Errors        []*Error
 }
 
@@ -200,7 +209,7 @@ func NewBatchErrorHandler() *BatchErrorHandler {
 }
 
 // Handle 处理单个事件的错误
-func (h *BatchErrorHandler) Handle(event interface{}, err error) {
+func (h *BatchErrorHandler) Handle(event any, err error) {
 	if err == nil {
 		return
 	}

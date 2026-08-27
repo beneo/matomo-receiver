@@ -70,6 +70,18 @@ func TestError_WithContext(t *testing.T) {
 	}
 }
 
+func TestError_ErrorIncludesDeterministicContext(t *testing.T) {
+	err := Wrap(errors.New("schema rejected row"), CodeStreamLoad, "stream load failed").
+		WithContext("table", "matomo_log_visit").
+		WithContext("attempt", 2).
+		WithContext("event_ids", []string{"event-b", "event-a"})
+
+	want := `[STREAM_LOAD] stream load failed: schema rejected row context={"attempt":2,"event_ids":["event-b","event-a"],"table":"matomo_log_visit"}`
+	if got := err.Error(); got != want {
+		t.Fatalf("Error() = %q, want %q", got, want)
+	}
+}
+
 func TestIsRetryable(t *testing.T) {
 	retryable := WrapRetryable(errors.New("timeout"), CodeTimeout, "operation timeout")
 	nonRetryable := New(CodeValidation, "invalid input")

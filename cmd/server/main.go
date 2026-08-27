@@ -10,12 +10,9 @@ import (
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
-	"github.com/cloudwego/hertz/pkg/app/middlewares/server/recovery"
-	"github.com/cloudwego/hertz/pkg/app/server"
 	"github.com/cloudwego/hertz/pkg/common/hlog"
-	"github.com/hertz-contrib/obs-opentelemetry/provider"
-	hertztracing "github.com/hertz-contrib/obs-opentelemetry/tracing"
 	zaplog "github.com/hertz-contrib/logger/zap"
+	"github.com/hertz-contrib/obs-opentelemetry/provider"
 	"github.com/hertz-contrib/requestid"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -25,6 +22,7 @@ import (
 	"github.com/beneo/matomo-receiver/internal/handler"
 	"github.com/beneo/matomo-receiver/internal/idgen"
 	"github.com/beneo/matomo-receiver/internal/ingest"
+	"github.com/beneo/matomo-receiver/internal/lifecycle"
 	"github.com/beneo/matomo-receiver/internal/obs"
 	"github.com/beneo/matomo-receiver/internal/starrocks"
 	"github.com/beneo/matomo-receiver/internal/tracker"
@@ -67,18 +65,110 @@ func main() {
 		defer p.Shutdown(ctx) // nolint:errcheck
 		hlog.Infof("OpenTelemetry tracing enabled, exporter: %s", cfg.OTELExporter)
 	}
+	readiness := lifecycle.NewReadiness("starting")
+	tracking := newTrackingSwitch(readiness)
+	h := newReceiverHTTPServer(cfg, readiness, tracking)
+	go func() {
+		if runErr := h.Run(); runErr != nil && ctx.Err() == nil {
+			readiness.SetNotReady("http_server_failed")
+			hlog.Errorf("HTTP server stopped unexpectedly: %v", runErr)
+			stop()
+		}
+	}()
 
 	// Initialize Redis
-	redisClient, err := cache.NewRedisClient(cache.RedisConfig{
-		Addr:     cfg.RedisAddr,
-		Password: cfg.RedisPassword,
-		DB:       cfg.RedisDB,
-	})
+	readiness.SetNotReady("redis_connecting")
+	redisClient, err := retryStartupDependency(
+		ctx,
+		cfg.StartupRetryInterval,
+		func(context.Context) (*cache.RedisClient, error) {
+			return cache.NewRedisClient(cache.RedisConfig{
+				Addr:     cfg.RedisAddr,
+				Password: cfg.RedisPassword,
+				DB:       cfg.RedisDB,
+			})
+		},
+		func(attempt int, retryErr error) {
+			if attempt == 1 || attempt%30 == 0 {
+				hlog.Warnf("Redis startup attempt %d failed: %v", attempt, retryErr)
+			}
+		},
+	)
 	if err != nil {
-		hlog.Fatalf("connect redis failed: %v", err)
+		readiness.SetNotReady("redis_unavailable")
+		hlog.Warnf("startup stopped before Redis became available: %v", err)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancel()
+		_ = h.Shutdown(shutdownCtx)
+		return
 	}
 	defer redisClient.Close() // nolint:errcheck
 	hlog.Infof("connected to redis at %s", cfg.RedisAddr)
+
+	instanceID, hostnameErr := os.Hostname()
+	if hostnameErr != nil || strings.TrimSpace(instanceID) == "" {
+		instanceID = "unknown-host"
+	}
+	lease, err := lifecycle.NewSingleWriterLease(
+		redisClient.Client(),
+		cfg.SingleWriterLeaseKey,
+		instanceID,
+		cfg.SingleWriterLeaseTTL,
+	)
+	if err != nil {
+		readiness.SetNotReady("lease_configuration_error")
+		hlog.Errorf("configure single-writer lease failed: %v", err)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancel()
+		_ = h.Shutdown(shutdownCtx)
+		return
+	}
+	readiness.SetNotReady("lease_not_held")
+	hlog.Infof("waiting for single-writer lease: instance=%s", lease.InstanceID())
+	for {
+		acquired, acquireErr := lease.Acquire(ctx)
+		if acquireErr != nil {
+			readiness.SetNotReady("lease_acquire_error")
+			hlog.Warnf("single-writer lease acquisition failed: instance=%s err=%v", lease.InstanceID(), acquireErr)
+		} else if acquired {
+			break
+		} else {
+			readiness.SetNotReady("lease_not_held")
+		}
+		timer := time.NewTimer(cfg.SingleWriterAcquireInterval)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			defer cancel()
+			_ = h.Shutdown(shutdownCtx)
+			return
+		case <-timer.C:
+		}
+	}
+	hlog.Infof("acquired single-writer lease: instance=%s", lease.InstanceID())
+	readiness.SetNotReady("initializing")
+	serviceCtx, serviceCancel := context.WithCancel(ctx)
+	defer serviceCancel()
+	leaseCtx, leaseCancel := context.WithCancel(context.Background())
+	defer leaseCancel()
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancel()
+		if releaseErr := lease.Release(releaseCtx); releaseErr != nil {
+			hlog.Errorf("release single-writer lease failed: instance=%s err=%v", lease.InstanceID(), releaseErr)
+		}
+	}()
+	leaseErrors := lease.Maintain(leaseCtx)
+	go func() {
+		if leaseErr, ok := <-leaseErrors; ok && leaseErr != nil {
+			readiness.SetNotReady("lease_lost")
+			hlog.Errorf("single-writer lease lost: instance=%s err=%v", lease.InstanceID(), leaseErr)
+			serviceCancel()
+		}
+	}()
 
 	// Initialize visitor profile store for cross-session visitor tracking
 	visitorProfileStore := cache.NewVisitorProfileStore(redisClient)
@@ -87,11 +177,66 @@ func main() {
 	visitStore := cache.NewVisitStateStore(redisClient, cfg.VisitTimeout, visitorProfileStore)
 	actionCache := cache.NewActionCache(redisClient, 0) // use default TTL
 
-	srClient, err := starrocks.New(ctx, cfg.StarRocksDSN)
+	databaseName, err := receiverDatabaseName(cfg.StarRocksDSN)
 	if err != nil {
-		hlog.Fatalf("connect starrocks failed: %v", err)
+		readiness.SetNotReady("starrocks_configuration_error")
+		hlog.Errorf("configure starrocks database failed: %v", err)
+		return
+	}
+	readiness.SetNotReady("starrocks_connecting")
+	srClient, err := retryStartupDependency(
+		serviceCtx,
+		cfg.StartupRetryInterval,
+		func(attemptCtx context.Context) (*starrocks.Client, error) {
+			return starrocks.New(attemptCtx, cfg.StarRocksDSN)
+		},
+		func(attempt int, retryErr error) {
+			if attempt == 1 || attempt%30 == 0 {
+				hlog.Warnf("StarRocks startup attempt %d failed: %v", attempt, retryErr)
+			}
+		},
+	)
+	if err != nil {
+		readiness.SetNotReady("starrocks_unavailable")
+		hlog.Warnf("startup stopped before StarRocks became available: %v", err)
+		return
 	}
 	defer srClient.Close() // nolint:errcheck
+	receiverTables := starrocks.ReceiverTables{
+		Action:           cfg.LogActionTable,
+		Visit:            cfg.LogVisitTable,
+		Link:             cfg.LogLinkTable,
+		Conversion:       cfg.LogConversionTable,
+		ConversionUnique: cfg.LogConversionOrderTable,
+		ConversionItem:   cfg.LogConversionItemTable,
+	}
+	readiness.SetNotReady("schema_verification")
+	_, err = retryStartupDependency(
+		serviceCtx,
+		cfg.StartupRetryInterval,
+		func(attemptCtx context.Context) (struct{}, error) {
+			return struct{}{}, starrocks.VerifyReceiverSchema(attemptCtx, srClient.DB(), databaseName, receiverTables)
+		},
+		func(attempt int, retryErr error) {
+			if attempt == 1 || attempt%30 == 0 {
+				hlog.Errorf("StarRocks schema verification attempt %d failed: %v", attempt, retryErr)
+			}
+		},
+	)
+	if err != nil {
+		readiness.SetNotReady("schema_incompatible")
+		hlog.Warnf("startup stopped before StarRocks schema became compatible: %v", err)
+		return
+	}
+	hlog.Infof("verified six-table receiver schema in database %s", databaseName)
+
+	actionFactSource, err := starrocks.NewSQLActionFactSource(srClient.DB(), cfg.LogActionTable)
+	if err != nil {
+		readiness.SetNotReady("action_source_configuration_error")
+		hlog.Errorf("configure action fact source failed: %v", err)
+		return
+	}
+	actionCache.SetFactSource(actionFactSource)
 
 	// 使用多表模式 (PHP Matomo 兼容)
 	// log_conversion, log_conversion_unique 和 log_conversion_item 使用 PRIMARY KEY 支持自动 UPSERT
@@ -108,53 +253,78 @@ func main() {
 		visitorProfileStore,
 	)
 	sink.SetMatomoSalt(cfg.MatomoSalt)
-	hlog.Infof("using multi-table mode (log_visit, log_action, log_link_visit_action, log_conversion, log_conversion_unique)")
+	ecommerceCartSource, err := starrocks.NewSQLEcommerceCartFactSource(
+		srClient.DB(),
+		cfg.LogConversionTable,
+		cfg.LogConversionItemTable,
+	)
+	if err != nil {
+		readiness.SetNotReady("ecommerce_source_configuration_error")
+		hlog.Errorf("configure ecommerce cart fact source failed: %v", err)
+		return
+	}
+	sink.SetEcommerceCartFactSource(ecommerceCartSource)
+	orderFactSource, err := tracker.NewSQLOrderFactSource(srClient.DB(), cfg.LogConversionOrderTable)
+	if err != nil {
+		readiness.SetNotReady("order_source_configuration_error")
+		hlog.Errorf("configure order fact source failed: %v", err)
+		return
+	}
+	orderGuard := tracker.NewOrderGuard(orderFactSource)
+	sink.SetOrderGuard(orderGuard)
+
+	recoveryStore, err := starrocks.NewBatchRecoveryStore(
+		redisClient.Client(),
+		cfg.BatchRecoveryKey,
+		cfg.SingleWriterLeaseKey,
+		lease.OwnerToken(),
+	)
+	if err != nil {
+		readiness.SetNotReady("batch_recovery_configuration_error")
+		hlog.Errorf("configure fixed batch recovery failed: %v", err)
+		return
+	}
+	streamConfig, configErr := receiverStreamLoadConfig(cfg)
+	if configErr != nil {
+		readiness.SetNotReady("stream_load_configuration_error")
+		hlog.Errorf("configure Stream Load failed: %v", configErr)
+		return
+	}
+	streamClient := starrocks.NewStreamLoadClient(streamConfig)
+	defer streamClient.Close() // nolint:errcheck
+	sink.SetStreamLoadClient(streamClient)
+	sink.SetBatchRecoveryStore(recoveryStore)
+
+	readiness.SetNotReady("batch_recovery")
+	recovered, recoveryErr := retryStartupDependency(
+		serviceCtx,
+		cfg.StartupRetryInterval,
+		func(attemptCtx context.Context) (bool, error) {
+			return finishRecoveredBatch(
+				attemptCtx,
+				sink,
+				cfg.FlushTimeout,
+				time.Duration(cfg.StreamLoadRetryBackoffMs)*time.Millisecond,
+			)
+		},
+		func(attempt int, retryErr error) {
+			if attempt == 1 || attempt%30 == 0 {
+				hlog.Errorf("fixed batch recovery attempt %d failed: %v", attempt, retryErr)
+			}
+		},
+	)
+	if recoveryErr != nil {
+		readiness.SetNotReady("batch_recovery_incomplete")
+		hlog.Warnf("startup stopped while recovering fixed batch: %v", recoveryErr)
+		return
+	}
+	if recovered {
+		hlog.Info("completed pending fixed batch before serving")
+	}
+	hlog.Info("using six-table ordinary synchronous Stream Load")
 
 	batcher := ingest.NewBatcher(sink, cfg.BatchSize, cfg.BatchInterval, cfg.BatchQueue, cfg.FlushTimeout)
 	batcher.Start()
-	defer batcher.Close()
-
-	// 创建带 tracing 支持的 Hertz server
-	tracer, tracerCfg := hertztracing.NewServerTracer()
-	h := server.New(
-		server.WithHostPorts(cfg.BindAddr),
-		server.WithMaxRequestBodySize(2<<20),
-		tracer, // 添加 tracer 选项
-	)
-
-	// 配置 Hertz ClientIP 函数以正确处理代理链
-	// 只有当 RemoteAddr 落在 TrustedCIDRs 内时，才信任 X-Forwarded-For / X-Real-IP
-	if trustedCIDRs := parseTrustedCIDRs(cfg.TrustedProxies); len(trustedCIDRs) > 0 {
-		opts := app.ClientIPOptions{
-			RemoteIPHeaders: []string{"X-Forwarded-For", "X-Real-IP"},
-			TrustedCIDRs:    trustedCIDRs,
-		}
-		h.SetClientIPFunc(app.ClientIPWithOption(opts))
-		hlog.Infof("Hertz ClientIP configured with trusted proxies: %s", cfg.TrustedProxies)
-	} else {
-		hlog.Info("No trusted proxies configured, using RemoteAddr directly")
-	}
-
-	h.Use(recovery.Recovery())
-	h.Use(hertztracing.ServerMiddleware(tracerCfg)) // 自动 HTTP tracing
-	h.Use(requestid.New())
-	h.Use(loggingMiddleware())
-
-	healthHandler := func(ctx context.Context, c *app.RequestContext) {
-		now := time.Now()
-		c.JSON(200, map[string]interface{}{
-			"status":   "ok",
-			"version":  Version,
-			"time":     now.Format("2006-01-02 15:04:05"),
-			"timezone": now.Location().String(),
-		})
-	}
-	h.GET("/health", healthHandler)
-	// /healthz 别名：兼容 deploy 文档与既有外部监控探针（改名 /health 前的老路径）
-	h.GET("/healthz", healthHandler)
-
-	h.StaticFile("/matomo.js", cfg.MatomoJSPath)
-	h.GET(cfg.MetricsPath, obs.MetricsHandler())
 
 	// Initialize tracker with all modules based on feature flags
 	// 6 Core Modules Assembly (per Matomo PHP architecture):
@@ -179,11 +349,11 @@ func main() {
 		RequireAuthForIP:   cfg.RequireAuthForIP,
 		RequireAuthForTime: cfg.RequireAuthForTime,
 		// Feature flags
-		EnableExclusions:    cfg.EnableExclusions,
-		EnableVisitManager:  cfg.EnableVisitManager,
+		EnableExclusions:   cfg.EnableExclusions,
+		EnableVisitManager: cfg.EnableVisitManager,
 		// EnableActionManager 已删除: Action 管理由 Sink 负责
-		EnableAuth:          cfg.EnableAuth,
-		EnableGoals:         cfg.EnableGoals,
+		EnableAuth:  cfg.EnableAuth,
+		EnableGoals: cfg.EnableGoals,
 		// IP processing config
 		IPConfig: &tracker.IPConfig{
 			TrustedProxies:      tracker.ParseTrustedProxies(cfg.TrustedProxies),
@@ -197,13 +367,26 @@ func main() {
 			KeepFragment:  cfg.URLKeepFragment,
 		},
 	}
+	trackerCfg.OrderGuard = orderGuard
 
 	// Wire up real implementations when enabled
 	var siteCacheImpl tracker.SiteCache
 	if cfg.EnableExclusions || cfg.EnableVisitManager || cfg.EnableGoals {
 		// Site cache is required by multiple modules
 		siteCacheStore := cache.NewSiteCacheStore(redisClient, 5*time.Minute)
-		siteCacheImpl = tracker.NewSiteCache(siteCacheStore)
+		siteFactSource, err := tracker.NewSQLSiteFactSource(srClient.DB(), "matomo_site")
+		if err != nil {
+			readiness.SetNotReady("site_source_configuration_error")
+			hlog.Errorf("configure site fact source failed: %v", err)
+			return
+		}
+		goalFactSource, err := tracker.NewSQLGoalFactSource(srClient.DB(), "matomo_goal")
+		if err != nil {
+			readiness.SetNotReady("goal_source_configuration_error")
+			hlog.Errorf("configure goal fact source failed: %v", err)
+			return
+		}
+		siteCacheImpl = tracker.NewSiteCacheWithFactSources(siteCacheStore, siteFactSource, goalFactSource)
 		trackerCfg.SiteCache = siteCacheImpl
 		hlog.Info("enabled site cache")
 	}
@@ -221,12 +404,12 @@ func main() {
 			hlog.Info("enabled heuristic visitor attribution")
 		}
 		trackerCfg.VisitManager = tracker.NewVisitManager(tracker.VisitConfig{
-			VisitStateStore:       visitStore,
-			VisitorCountStore:     visitorCountStore,
-			HeuristicAttrStore:    heuristicAttrStore,
-			VisitTimeout:          cfg.VisitTimeout,
-			EnableHeuristicAttr:   cfg.EnableHeuristicAttr,
-			MatomoSalt:            cfg.MatomoSalt,
+			VisitStateStore:     visitStore,
+			VisitorCountStore:   visitorCountStore,
+			HeuristicAttrStore:  heuristicAttrStore,
+			VisitTimeout:        cfg.VisitTimeout,
+			EnableHeuristicAttr: cfg.EnableHeuristicAttr,
+			MatomoSalt:          cfg.MatomoSalt,
 		})
 		hlog.Info("enabled visit management")
 	}
@@ -237,14 +420,28 @@ func main() {
 
 	if cfg.EnableAuth {
 		tokenCache := cache.NewTokenAuthCache(redisClient, 10*time.Minute)
+		authFactSource, err := tracker.NewSQLAuthFactSource(
+			srClient.DB(),
+			cfg.MatomoSalt,
+			"matomo_user_token_auth",
+			"matomo_user",
+			"matomo_access",
+		)
+		if err != nil {
+			readiness.SetNotReady("auth_source_configuration_error")
+			hlog.Errorf("configure authentication fact source failed: %v", err)
+			return
+		}
 		trackerCfg.Authenticator = tracker.NewAuthenticator(tracker.AuthConfig{
 			TokenCache:     tokenCache,
+			FactSource:     authFactSource,
 			AllowAnonymous: true, // Allow requests without token for backward compat
 		})
 		hlog.Info("enabled token authentication")
 	}
 
 	if cfg.EnableGoals && siteCacheImpl != nil {
+		sink.SetGoalProvider(siteCacheImpl)
 		// GoalManager needs site cache to load goal configurations
 		trackerCfg.GoalManager = tracker.NewGoalManager(tracker.GoalManagerConfig{
 			SiteCache: siteCacheImpl,
@@ -302,21 +499,41 @@ func main() {
 
 	t := tracker.New(trackerCfg)
 	adapter := handler.NewTrackerAdapter(t)
-	h.GET("/matomo.php", adapter.Handle)
-	h.POST("/matomo.php", adapter.Handle)
-	h.OPTIONS("/matomo.php", adapter.Handle) // CORS preflight
+	tracking.SetTarget(adapter.Handle)
+	readiness.SetReady()
+	hlog.Infof("receiver ready: instance=%s write_mode=%s", lease.InstanceID(), cfg.StarRocksWriteMode)
 
-	go func() {
-		h.Spin()
-	}()
-
-	<-ctx.Done()
+	<-serviceCtx.Done()
+	if readiness.Snapshot().Ready {
+		readiness.SetNotReady("shutting_down")
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 	if err := h.Shutdown(shutdownCtx); err != nil {
 		hlog.Errorf("shutdown failed: %v", err)
 	}
-	time.Sleep(100 * time.Millisecond) // allow pending logs to flush
+	shutdownStats := batcher.CloseContext(shutdownCtx)
+	if shutdownStats.Drained {
+		hlog.Info("shutdown drained all accepted hits")
+		return
+	}
+	observationCtx, observationCancel := context.WithTimeout(context.Background(), time.Second)
+	defer observationCancel()
+	recoveryPending, recoveryErr := recoveryStore.Pending(observationCtx)
+	if recoveryErr != nil {
+		hlog.Errorf("shutdown recovery status unknown: err=%v", recoveryErr)
+	}
+	classifications := shutdownHitClassifications(shutdownStats, recoveryPending, recoveryErr)
+	observeShutdownHitClassifications(classifications)
+	hlog.Errorf(
+		"shutdown deadline expired: queued_hits_final_loss=%d current_batch_hits=%d recovery_pending=%t current_batch_recoverable=%d current_batch_final_loss=%d current_batch_recovery_unknown=%d",
+		classifications["queued_final_loss"],
+		shutdownStats.CurrentBatchHits,
+		recoveryPending,
+		classifications["current_batch_recoverable"],
+		classifications["current_batch_final_loss"],
+		classifications["current_batch_recovery_unknown"],
+	)
 }
 
 func setupLogger(level string) {
@@ -381,10 +598,37 @@ func loggingMiddleware() app.HandlerFunc {
 		start := time.Now()
 		c.Next(ctx)
 		rid := requestid.Get(c)
-		// 使用 CtxInfof 自动关联 trace ID
-		hlog.CtxInfof(ctx, "%s %s status=%d duration=%s rid=%s",
-			string(c.Method()), c.FullPath(), c.Response.StatusCode(), time.Since(start), rid)
+		format := "%s %s status=%d duration=%s rid=%s"
+		args := []any{string(c.Method()), c.FullPath(), c.Response.StatusCode(), time.Since(start), rid}
+		switch classifyRequestLog(c.Response.StatusCode()) {
+		case requestLogError:
+			hlog.CtxErrorf(ctx, format, args...)
+		case requestLogWarn:
+			hlog.CtxWarnf(ctx, format, args...)
+		default:
+			// Successful tracking traffic is high-volume evidence carried by
+			// metrics; keeping it below info preserves the incident log window.
+			hlog.CtxDebugf(ctx, format, args...)
+		}
 	}
+}
+
+type requestLogSeverity uint8
+
+const (
+	requestLogDebug requestLogSeverity = iota
+	requestLogWarn
+	requestLogError
+)
+
+func classifyRequestLog(status int) requestLogSeverity {
+	if status >= 500 {
+		return requestLogError
+	}
+	if status >= 400 {
+		return requestLogWarn
+	}
+	return requestLogDebug
 }
 
 // parseTrustedCIDRs 解析可信代理 CIDR 列表

@@ -40,4 +40,3 @@ func InitTracer(ctx context.Context, endpoint, serviceName string) (*sdktrace.Tr
 	otel.SetTracerProvider(tp)
 	return tp, nil
 }
-

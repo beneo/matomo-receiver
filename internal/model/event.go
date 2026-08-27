@@ -17,6 +17,7 @@ type Event struct {
 	ActionName    string
 	URL           string
 	Referer       string
+	RefererURL    string // _ref attribution override retained for Worker enrichment
 	VisitorID     string
 	UserID        string
 	UserAgent     string
@@ -63,6 +64,7 @@ type Event struct {
 
 	// Visit control
 	NewVisit   bool   // new_visit=1 forces a new visit
+	IsPing     bool   // ping=1 heartbeat; updates only an existing visit's total time
 	IDVisit    int64  // Visit ID from tracker (populated by tracker, consumed by sink to avoid second GetOrCreate)
 	PageviewID string // pv_id parameter - Pageview ID (first 6 chars)
 
@@ -137,6 +139,12 @@ func (e *Event) EnsureTimestamps(now time.Time) {
 	}
 }
 
+// HasEcommerceOrder follows PHP empty() semantics for the query-string order
+// ID: both an absent value and the literal string "0" mean a cart update.
+func (e Event) HasEcommerceOrder() bool {
+	return e.EcommerceID != "" && e.EcommerceID != "0"
+}
+
 // Columns returns the column order used by the StarRocks client.
 func (e Event) Columns() []string {
 	return []string{
@@ -148,14 +156,14 @@ func (e Event) Columns() []string {
 }
 
 // Values returns the values aligned with Columns().
-func (e Event) Values() []interface{} {
-	var custom interface{}
+func (e Event) Values() []any {
+	var custom any
 	if len(e.CustomVars) > 0 {
 		if b, err := json.Marshal(e.CustomVars); err == nil {
 			custom = string(b)
 		}
 	}
-	return []interface{}{
+	return []any{
 		e.EventID,
 		e.SiteID,
 		e.EventType,
@@ -184,4 +192,3 @@ func (e Event) Values() []interface{} {
 		e.ReceivedAt,
 	}
 }
-

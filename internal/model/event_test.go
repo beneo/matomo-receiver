@@ -41,4 +41,3 @@ func TestValuesCustomVars(t *testing.T) {
 		t.Fatalf("custom vars not marshaled correctly")
 	}
 }
-

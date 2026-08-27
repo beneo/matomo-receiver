@@ -1,5 +1,7 @@
 package dto
 
+import "encoding/json"
+
 // TrackerResponse represents the HTTP response to return.
 type TrackerResponse struct {
 	StatusCode  int
@@ -78,6 +80,12 @@ func CORSPreflight(origin string) *TrackerResponse {
 func ErrorJSON(statusCode int, message string, requestID string) *TrackerResponse {
 	resp := NewTrackerResponse(statusCode)
 	resp.ContentType = "application/json"
-	resp.Body = []byte(`{"error":"` + message + `","request_id":"` + requestID + `"}`)
+	resp.Body, _ = json.Marshal(struct {
+		Error     string `json:"error"`
+		RequestID string `json:"request_id"`
+	}{
+		Error:     message,
+		RequestID: requestID,
+	})
 	return resp
 }

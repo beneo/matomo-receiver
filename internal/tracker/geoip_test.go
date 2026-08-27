@@ -81,7 +81,7 @@ func TestGeoIPLookup_RealDatabase(t *testing.T) {
 		{
 			name:            "Cloudflare DNS (1.1.1.1)",
 			ip:              "1.1.1.1",
-			expectCountry:   "", // country may vary or be empty
+			expectCountry:   "",    // country may vary or be empty
 			expectHasResult: false, // may return nil if no country/coords
 		},
 		// Baidu China

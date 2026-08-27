@@ -27,6 +27,12 @@ func (b *BulkRequest) ShouldSendImage(defaultValue bool) bool {
 	return *b.SendImage == 1
 }
 
+// ShouldSendResponse matches BulkTracking's outer send_image switch: responses
+// are enabled by default and disabled only by send_image=0.
+func (b *BulkRequest) ShouldSendResponse() bool {
+	return b.SendImage == nil || *b.SendImage != 0
+}
+
 // HasTokenAuth returns whether a token_auth was provided.
 func (b *BulkRequest) HasTokenAuth() bool {
 	return b.TokenAuth != ""
@@ -38,21 +44,25 @@ type BulkResponse struct {
 	Status string `json:"status"`
 
 	// Tracked is the number of successfully tracked requests.
-	Tracked int `json:"tracked,omitempty"`
+	Tracked int `json:"tracked"`
 
 	// Invalid is the number of invalid/skipped requests.
-	Invalid int `json:"invalid,omitempty"`
+	Invalid int `json:"invalid"`
+
+	// InvalidIndices is disclosed only for an authenticated super user.
+	InvalidIndices []int `json:"invalid_indices,omitempty"`
 
 	// Error message if status is "error"
 	Error string `json:"error,omitempty"`
 }
 
 // NewBulkSuccess creates a successful bulk response.
-func NewBulkSuccess(tracked, invalid int) *BulkResponse {
+func NewBulkSuccess(tracked, invalid int, invalidIndices []int) *BulkResponse {
 	return &BulkResponse{
-		Status:  "success",
-		Tracked: tracked,
-		Invalid: invalid,
+		Status:         "success",
+		Tracked:        tracked,
+		Invalid:        invalid,
+		InvalidIndices: invalidIndices,
 	}
 }
 

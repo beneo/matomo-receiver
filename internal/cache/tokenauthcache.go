@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -21,6 +22,7 @@ const (
 // TokenAuthInfo contains cached authentication information for a token.
 type TokenAuthInfo struct {
 	IsValid        bool   `json:"is_valid"`
+	IsSuperUser    bool   `json:"is_super_user"`
 	HasAdminAccess bool   `json:"has_admin_access"`
 	HasWriteAccess bool   `json:"has_write_access"`
 	CanSetIPTime   bool   `json:"can_set_ip_time"`
@@ -49,13 +51,10 @@ func NewTokenAuthCache(redisClient *RedisClient, ttl time.Duration) *TokenAuthCa
 
 // tokenAuthKey generates the Redis key for a token+site combination.
 func tokenAuthKey(token string, siteID int64) string {
-	// Use token hash prefix to avoid exposing full token in Redis keys
-	// This is a simple approach; in production, use a proper hash
-	tokenPrefix := token
-	if len(token) > 8 {
-		tokenPrefix = token[:8]
-	}
-	return fmt.Sprintf("%s:%s:%d", TokenAuthKeyPrefix, tokenPrefix, siteID)
+	// The full digest both hides the credential and preserves token identity.
+	// A plaintext prefix is not unique and can reuse another token's permissions.
+	digest := sha256.Sum256([]byte(token))
+	return fmt.Sprintf("%s:%x:%d", TokenAuthKeyPrefix, digest, siteID)
 }
 
 // GetTokenAuth retrieves cached auth info for a token.

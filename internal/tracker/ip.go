@@ -7,19 +7,19 @@ import (
 
 // IPConfig holds IP processing configuration.
 type IPConfig struct {
-	TrustedProxies       []string // List of trusted proxy IPs/CIDRs
-	EnableAnonymization  bool     // Enable IP anonymization
-	AnonymizeMaskIPv4    int      // Number of octets to mask for IPv4 (default 2 = x.x.0.0)
-	AnonymizeMaskIPv6    int      // Number of groups to mask for IPv6 (default 3)
+	TrustedProxies      []string // List of trusted proxy IPs/CIDRs
+	EnableAnonymization bool     // Enable IP anonymization
+	AnonymizeMaskIPv4   int      // Number of octets to mask for IPv4 (default 2 = x.x.0.0)
+	AnonymizeMaskIPv6   int      // Number of groups to mask for IPv6 (default 3)
 }
 
 // DefaultIPConfig returns default IP configuration.
 func DefaultIPConfig() *IPConfig {
 	return &IPConfig{
-		TrustedProxies:       nil,
-		EnableAnonymization:  false,
-		AnonymizeMaskIPv4:    2, // Mask last 2 octets: x.x.0.0
-		AnonymizeMaskIPv6:    3, // Mask last 3 groups
+		TrustedProxies:      nil,
+		EnableAnonymization: false,
+		AnonymizeMaskIPv4:   2, // Mask last 2 octets: x.x.0.0
+		AnonymizeMaskIPv6:   3, // Mask last 3 groups
 	}
 }
 

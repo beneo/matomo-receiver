@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 // AuthConfig holds configuration for the authenticator.
 type AuthConfig struct {
 	TokenCache         *cache.TokenAuthCache
+	FactSource         AuthFactSource
 	AllowAnonymous     bool          // Allow requests without token_auth
 	RequireAuthForIP   bool          // Require auth for cip override (default true)
 	RequireAuthForTime bool          // Require auth for cdt override (default true)
@@ -26,12 +28,32 @@ type AuthConfig struct {
 // authenticator implements the Authenticator interface.
 type authenticator struct {
 	tokenCache         *cache.TokenAuthCache
+	factSource         AuthFactSource
 	allowAnonymous     bool
 	requireAuthForIP   bool
 	requireAuthForTime bool
 	requireAuthForCID  bool
 	backtrackWindow    time.Duration
 	superUserTokens    map[string]bool // Hash -> true for O(1) lookup
+}
+
+// AuthFactQuery identifies one token permission decision without logging or
+// persisting the raw token outside the authentication boundary.
+type AuthFactQuery struct {
+	Token  string
+	SiteID int64
+}
+
+// AuthFactSource resolves token permissions from the system of record.
+// Missing queries are omitted from the result map.
+type AuthFactSource interface {
+	FindAuthResults(ctx context.Context, queries []AuthFactQuery) (map[AuthFactQuery]AuthResult, error)
+}
+
+// AuthPrefetcher resolves the distinct token/site decisions for one HTTP
+// request before the shared per-hit intake path runs.
+type AuthPrefetcher interface {
+	PrefetchAuth(ctx context.Context, queries []AuthFactQuery) error
 }
 
 // NewAuthenticator creates a new authenticator.
@@ -63,6 +85,7 @@ func NewAuthenticator(cfg AuthConfig) Authenticator {
 
 	return &authenticator{
 		tokenCache:         cfg.TokenCache,
+		factSource:         cfg.FactSource,
 		allowAnonymous:     cfg.AllowAnonymous,
 		requireAuthForIP:   requireIP,
 		requireAuthForTime: requireTime,
@@ -108,6 +131,7 @@ func (a *authenticator) Authenticate(ctx context.Context, token string, siteID i
 	if a.superUserTokens[tokenHash] {
 		return &AuthResult{
 			IsValid:        true,
+			IsSuperUser:    true,
 			HasAdminAccess: true,
 			HasWriteAccess: true,
 			CanSetIPTime:   true,
@@ -118,21 +142,13 @@ func (a *authenticator) Authenticate(ctx context.Context, token string, siteID i
 	if a.tokenCache != nil {
 		authInfo, err := a.tokenCache.GetTokenAuth(ctx, token, siteID)
 		if err != nil {
-			// Cache error - fail open or closed based on config
-			if a.allowAnonymous {
-				return &AuthResult{
-					IsValid:        true,
-					HasAdminAccess: false,
-					HasWriteAccess: true,
-					CanSetIPTime:   false,
-				}, nil
-			}
 			return nil, fmt.Errorf("token validation failed: %w", err)
 		}
 
 		if authInfo != nil {
 			return &AuthResult{
 				IsValid:        authInfo.IsValid,
+				IsSuperUser:    authInfo.IsSuperUser,
 				HasAdminAccess: authInfo.HasAdminAccess,
 				HasWriteAccess: authInfo.HasWriteAccess,
 				CanSetIPTime:   authInfo.CanSetIPTime,
@@ -140,15 +156,91 @@ func (a *authenticator) Authenticate(ctx context.Context, token string, siteID i
 		}
 	}
 
-	// No cache or token not found in cache
-	// In production, this would query the database
-	// For now, return basic write access for any valid-format token
+	if a.factSource != nil {
+		query := AuthFactQuery{Token: token, SiteID: siteID}
+		results, err := a.factSource.FindAuthResults(ctx, []AuthFactQuery{query})
+		if err != nil {
+			return nil, fmt.Errorf("token fact lookup failed: %w", err)
+		}
+		result := results[query]
+		if a.tokenCache != nil {
+			_ = a.tokenCache.SetTokenAuth(ctx, token, siteID, tokenAuthInfo(result))
+		}
+		return &result, nil
+	}
+
+	// A well-formed token is not evidence of identity. A cache miss (or no
+	// configured fact source) grants no permissions; ordinary hits can still be
+	// accepted through the anonymous policy at the intake layer.
 	return &AuthResult{
-		IsValid:        true,
+		IsValid:        false,
 		HasAdminAccess: false,
-		HasWriteAccess: true,
-		CanSetIPTime:   true, // Allow for backward compat
+		HasWriteAccess: false,
+		CanSetIPTime:   false,
 	}, nil
+}
+
+// PrefetchAuth fills positive and negative token cache entries with one
+// fact-source read. Configured static superuser tokens need no source lookup.
+func (a *authenticator) PrefetchAuth(ctx context.Context, queries []AuthFactQuery) error {
+	if a.tokenCache == nil || a.factSource == nil {
+		return nil
+	}
+
+	unique := make(map[AuthFactQuery]struct{}, len(queries))
+	for _, query := range queries {
+		if !isValidTokenFormat(query.Token) || query.SiteID < 0 {
+			continue
+		}
+		if a.superUserTokens[hashToken(query.Token)] {
+			continue
+		}
+		unique[query] = struct{}{}
+	}
+	missing := make([]AuthFactQuery, 0, len(unique))
+	for query := range unique {
+		cached, err := a.tokenCache.GetTokenAuth(ctx, query.Token, query.SiteID)
+		if err != nil {
+			return fmt.Errorf("get token cache: %w", err)
+		}
+		if cached == nil {
+			missing = append(missing, query)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	slices.SortFunc(missing, func(left, right AuthFactQuery) int {
+		if left.SiteID < right.SiteID {
+			return -1
+		}
+		if left.SiteID > right.SiteID {
+			return 1
+		}
+		return strings.Compare(left.Token, right.Token)
+	})
+
+	results, err := a.factSource.FindAuthResults(ctx, missing)
+	if err != nil {
+		return fmt.Errorf("find auth facts: %w", err)
+	}
+	for _, query := range missing {
+		result := results[query]
+		if err := a.tokenCache.SetTokenAuth(ctx, query.Token, query.SiteID, tokenAuthInfo(result)); err != nil {
+			return fmt.Errorf("cache auth fact: %w", err)
+		}
+	}
+	return nil
+}
+
+func tokenAuthInfo(result AuthResult) *cache.TokenAuthInfo {
+	return &cache.TokenAuthInfo{
+		IsValid:        result.IsValid,
+		IsSuperUser:    result.IsSuperUser,
+		HasAdminAccess: result.HasAdminAccess,
+		HasWriteAccess: result.HasWriteAccess,
+		CanSetIPTime:   result.CanSetIPTime,
+	}
 }
 
 // ValidateOverridePermissions checks if the auth result allows override parameters.
@@ -253,6 +345,7 @@ func (s *strictAuthenticator) Authenticate(ctx context.Context, token string, si
 	if s.superUserTokens[tokenHash] {
 		return &AuthResult{
 			IsValid:        true,
+			IsSuperUser:    true,
 			HasAdminAccess: true,
 			HasWriteAccess: true,
 			CanSetIPTime:   true,
@@ -357,6 +450,10 @@ func (v *AuthValidator) ValidateRequest(ctx context.Context, req *ParsedRequest,
 // ValidateTimestamp validates event timestamp without requiring AuthValidator.
 // Use this for basic validation before auth is checked.
 // Returns (adjustedTime, error) where adjustedTime may be clamped to valid range.
+//
+// 现状：解析器不再采信 cdt（见 request.go 的时间戳一节），hasCustomTime 恒为 false，
+// 本函数在生产路径上直接返回 eventTime。保留其实现与测试，是为了重新支持
+// 带鉴权的 cdt 时能原样接回；此前请勿把它当作生效中的时间校验。
 func ValidateTimestamp(eventTime time.Time, hasCustomTime bool, backtrackWindow time.Duration) (time.Time, error) {
 	if !hasCustomTime {
 		return eventTime, nil
@@ -414,7 +511,7 @@ func (a *AuthResult) GetPermissionLevel() TokenPermission {
 	if !a.IsValid {
 		return PermissionNone
 	}
-	if a.HasAdminAccess && a.CanSetIPTime {
+	if a.IsSuperUser {
 		return PermissionSuperUser
 	}
 	if a.HasAdminAccess {

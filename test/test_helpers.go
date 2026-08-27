@@ -34,9 +34,9 @@ type MatomoRequest struct {
 	WindowsMedia int
 
 	// Browser info
-	Resolution      string
-	AcceptLanguage  string
-	UserAgent       string
+	Resolution     string
+	AcceptLanguage string
+	UserAgent      string
 
 	// Custom dimensions
 	Dimension1 string

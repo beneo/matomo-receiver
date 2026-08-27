@@ -149,10 +149,10 @@ func TestIPProcessor_ProcessIP(t *testing.T) {
 			wantProxy: true,
 		},
 		{
-			name:     "from trusted proxy without XFF",
-			remoteIP: "10.0.0.1",
-			headers:  nil,
-			wantIP:   "10.0.0.1",
+			name:      "from trusted proxy without XFF",
+			remoteIP:  "10.0.0.1",
+			headers:   nil,
+			wantIP:    "10.0.0.1",
 			wantProxy: false,
 		},
 		{

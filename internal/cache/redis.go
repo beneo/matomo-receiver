@@ -30,6 +30,7 @@ func NewRedisClient(cfg RedisConfig) (*RedisClient, error) {
 	// Test connection
 	ctx := context.Background()
 	if err := client.Ping(ctx).Err(); err != nil {
+		_ = client.Close()
 		return nil, fmt.Errorf("redis ping failed: %w", err)
 	}
 

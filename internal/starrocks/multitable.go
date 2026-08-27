@@ -3,7 +3,9 @@ package starrocks
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/common/hlog"
@@ -11,22 +13,54 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/beneo/matomo-receiver/internal/cache"
+	"github.com/beneo/matomo-receiver/internal/ingest"
 	"github.com/beneo/matomo-receiver/internal/model"
 	"github.com/beneo/matomo-receiver/internal/obs"
+	"github.com/beneo/matomo-receiver/internal/tracker"
 	"github.com/beneo/matomo-receiver/internal/tracker/fingerprint"
 )
 
 // MultiTableSink writes events into Matomo-compatible log_* tables in StarRocks.
 // It uses Redis for visit state management and action ID caching.
 type MultiTableSink struct {
-	db               *Client
-	logVisitTable    string
-	logActionTable   string
-	logLinkTable     string
-	visitStore       *cache.VisitStateStore
-	actionCache      *cache.ActionCache
-	conversionWriter *ConversionWriter
-	matomoSalt       string // Global salt for config_id generation
+	db                  *Client
+	logVisitTable       string
+	logActionTable      string
+	logLinkTable        string
+	visitStore          *cache.VisitStateStore
+	actionCache         *cache.ActionCache
+	conversionWriter    *ConversionWriter
+	streamClient        *StreamLoadClient
+	recoveryStore       *BatchRecoveryStore
+	goalProvider        GoalProvider
+	ecommerceCartSource EcommerceCartFactSource
+	orderGuard          *tracker.OrderGuard
+	matomoSalt          string // Global salt for config_id generation
+}
+
+type preparedMultiTableBatch struct {
+	sink                   *MultiTableSink
+	actionRows             []actionRow
+	actionRowEventIDs      [][]string
+	visitRows              []visitRow
+	visitRowEventIDs       [][]string
+	linkRows               []linkRow
+	linkRowEventIDs        [][]string
+	conversionRows         []ConversionRow
+	conversionRowEventIDs  [][]string
+	conversionItemRows     []ConversionItemRow
+	conversionItemEventIDs [][]string
+	publishActionEntries   []*cache.ActionEntry
+	visitBatch             *cache.VisitBatch
+	useStreamLoad          bool
+	streamWrites           []*fixedStreamWrite
+	batchID                string
+	eventIDs               []string
+	hitCount               int
+	statePublication       cache.StatePublication
+	recoveryRecord         *batchRecoveryRecord
+	recoverySaved          atomic.Bool
+	orderKeys              []tracker.OrderKey
 }
 
 // NewMultiTableSink constructs a multi-table sink using an existing StarRocks client.
@@ -66,10 +100,107 @@ func (m *MultiTableSink) SetMatomoSalt(salt string) {
 	m.matomoSalt = salt
 }
 
+// SetGoalProvider installs the cached, source-backed goal configuration used
+// during asynchronous batch translation.
+func (m *MultiTableSink) SetGoalProvider(provider GoalProvider) {
+	m.goalProvider = provider
+}
+
+// SetEcommerceCartFactSource installs the durable cart/item source used when
+// a published visit cache does not contain a known cart snapshot.
+func (m *MultiTableSink) SetEcommerceCartFactSource(source EcommerceCartFactSource) {
+	m.ecommerceCartSource = source
+}
+
+// SetOrderGuard installs the intake reservation lifecycle. Reservations stay
+// held across retries and are committed only after all writes and Redis state
+// publication reach terminal success.
+func (m *MultiTableSink) SetOrderGuard(guard *tracker.OrderGuard) {
+	m.orderGuard = guard
+}
+
+// SetStreamLoadClient selects ordinary synchronous Stream Load for prepared
+// batch writes. A nil client keeps the SQL INSERT rollback path.
+func (m *MultiTableSink) SetStreamLoadClient(client *StreamLoadClient) {
+	m.streamClient = client
+}
+
 // Insert maps events into log_action/log_visit/log_link_visit_action and executes batch inserts.
 func (m *MultiTableSink) Insert(ctx context.Context, events []model.Event) error {
+	prepared, err := m.Prepare(ctx, events)
+	if err != nil {
+		return err
+	}
+	return prepared.Write(ctx)
+}
+
+// Prepare performs the PHP-to-Go translation exactly once and freezes every
+// row and absolute state update before any storage retry starts.
+func (m *MultiTableSink) Prepare(ctx context.Context, events []model.Event) (ingest.PreparedBatch, error) {
 	if len(events) == 0 {
-		return nil
+		return &preparedMultiTableBatch{sink: m}, nil
+	}
+	now := time.Now()
+	validEvents := make([]model.Event, 0, len(events))
+	for i := range events {
+		event := events[i]
+		event.EnsureTimestamps(now)
+		if err := validateEventAgainstSupportedSchema(event); err != nil {
+			m.releaseOrderReservation(event)
+			obs.ObserveBadHits("schema_contract", 1)
+			hlog.CtxWarnf(ctx, "isolated invalid hit before batch freeze: event_id=%s reason=%v", event.EventID, err)
+			continue
+		}
+		validEvents = append(validEvents, event)
+	}
+	if len(validEvents) == 0 {
+		return &preparedMultiTableBatch{sink: m}, nil
+	}
+	events = validEvents
+	goalsBySite, err := m.loadBatchGoals(ctx, events)
+	if err != nil {
+		return nil, fmt.Errorf("load batch goals: %w", err)
+	}
+	knownGoalEvents := make([]model.Event, 0, len(events))
+	for _, event := range events {
+		if event.GoalID != nil && *event.GoalID > 0 && findGoal(goalsBySite[event.SiteID], *event.GoalID) == nil {
+			m.releaseOrderReservation(event)
+			obs.ObserveBadHits("unknown_goal", 1)
+			hlog.CtxWarnf(
+				ctx,
+				"isolated unknown explicit goal before batch freeze: event_id=%s site_id=%d goal_id=%d",
+				event.EventID,
+				event.SiteID,
+				*event.GoalID,
+			)
+			continue
+		}
+		knownGoalEvents = append(knownGoalEvents, event)
+	}
+	if len(knownGoalEvents) == 0 {
+		return &preparedMultiTableBatch{sink: m}, nil
+	}
+	goalRevenueEvents := make([]model.Event, 0, len(knownGoalEvents))
+	for _, event := range knownGoalEvents {
+		violation, validationErr := validateEventGoalRevenue(event, goalsBySite[event.SiteID])
+		if validationErr != nil {
+			return nil, fmt.Errorf("validate goal revenue configuration: %w", validationErr)
+		}
+		if violation != nil {
+			m.releaseOrderReservation(event)
+			obs.ObserveBadHits("schema_contract", 1)
+			hlog.CtxWarnf(ctx, "isolated invalid goal revenue before batch freeze: event_id=%s reason=%v", event.EventID, violation)
+			continue
+		}
+		goalRevenueEvents = append(goalRevenueEvents, event)
+	}
+	if len(goalRevenueEvents) == 0 {
+		return &preparedMultiTableBatch{sink: m}, nil
+	}
+	events = goalRevenueEvents
+	cartFacts, cartFactsLoaded, err := m.loadBatchEcommerceCartFacts(ctx, events)
+	if err != nil {
+		return nil, fmt.Errorf("load batch ecommerce carts: %w", err)
 	}
 
 	// 创建数据库写入 span
@@ -82,59 +213,95 @@ func (m *MultiTableSink) Insert(ctx context.Context, events []model.Event) error
 	// 将 N*M 次 Redis 调用减少到 3 次
 	actionMap, newActionRows, err := m.collectAllActionsBatch(ctx, events)
 	if err != nil {
-		return fmt.Errorf("collect all actions batch error: %w", err)
+		return nil, fmt.Errorf("collect all actions batch error: %w", err)
+	}
+	actionRowEventIDs, err := m.mapActionRowsToEvents(events, actionMap, newActionRows)
+	if err != nil {
+		return nil, fmt.Errorf("map action rows to source events: %w", err)
+	}
+	visitBatch := m.visitStore.BeginBatch()
+	visitRequests := make([]cache.VisitRequest, 0, len(events))
+	for _, event := range events {
+		visitRequests = append(visitRequests, cache.VisitRequest{
+			SiteID:    event.SiteID,
+			VisitorID: event.VisitorID,
+			EventTime: event.EventTime,
+		})
+	}
+	if err := visitBatch.Prefetch(ctx, visitRequests); err != nil {
+		return nil, fmt.Errorf("prefetch visit batch: %w", err)
 	}
 
 	visitRows := make(map[int64]visitRow) // key: idvisit
+	visitEventIDs := make(map[int64][]string)
 	var linkRows []linkRow
-	var timeSpentUpdates []linkTimeSpentUpdate // 用于 Partial Update 上一条记录的 time_spent
+	var linkRowEventIDs [][]string
+	var conversionRows []ConversionRow
+	var conversionRowEventIDs [][]string
+	var conversionItemRows []ConversionItemRow
+	var conversionItemEventIDs [][]string
 
 	for _, evt := range events {
 		evt.EnsureTimestamps(time.Now())
+		if evt.IsPing {
+			state, found, err := visitBatch.GetExisting(ctx, evt.SiteID, evt.VisitorID, evt.EventTime)
+			if err != nil {
+				return nil, fmt.Errorf("ping visit state error: %w", err)
+			}
+			if !found {
+				continue
+			}
+			totalTime := 1 + int(evt.EventTime.Sub(state.FirstActionTime).Seconds())
+			if totalTime < 0 {
+				totalTime = 0
+			}
+			state.TotalTime = totalTime
+			visitRows[state.IDVisit] = buildVisitRowFromState(state)
+			visitEventIDs[state.IDVisit] = appendUniqueEventID(visitEventIDs[state.IDVisit], evt.EventID)
+			continue
+		}
+		recordsAction := !isActionlessConversionEvent(evt)
 
 		// Determine action type
-		isEvent := evt.EventType == "event"
-		isPageview := evt.EventType == "pageview"
-		isSearch := evt.EventType == "search"
+		isEvent := evt.EventType == "event" && recordsAction
+		isPageview := evt.EventType == "pageview" && recordsAction
+		isSearch := evt.EventType == "search" && recordsAction
 		// Note: outlink, download types are handled via action refs
 		_ = evt.EventType == "outlink"  // isOutlink - tracked via refs.outlinkID
 		_ = evt.EventType == "download" // isDownload - tracked via refs.downloadID
 
-		// Get visit state - prefer using IDVisit from tracker to avoid race condition
-		var state *cache.VisitState
-		var isNewVisit bool
-		var err error
-
-		if evt.IDVisit > 0 {
-			// Tracker already created/retrieved visit, just get the state (no new visit creation)
-			state, err = m.visitStore.Get(ctx, evt.SiteID, evt.VisitorID, evt.EventTime)
-			if err != nil {
-				// Redis state expired or not found - fallback to GetOrCreate
-				state, isNewVisit, err = m.visitStore.GetOrCreate(
-					ctx, evt.SiteID, evt.VisitorID, evt.EventTime, isEvent, false,
-				)
-			} else {
-				// Get succeeded - use evt.NewVisit from tracker to determine if this is a new visit
-				// 使用 Tracker 设置的 NewVisit 标志，因为 Get() 不返回 isNewVisit
-				isNewVisit = evt.NewVisit
-			}
-		} else {
-			// Legacy path: no IDVisit from tracker (e.g., direct sink usage in tests)
-			state, isNewVisit, err = m.visitStore.GetOrCreate(
-				ctx, evt.SiteID, evt.VisitorID, evt.EventTime, isEvent, evt.NewVisit,
-			)
-		}
+		state, isNewVisit, err := visitBatch.GetOrCreate(
+			ctx,
+			evt.SiteID,
+			evt.VisitorID,
+			evt.UserID,
+			evt.EventTime,
+			isEvent,
+			evt.NewVisit,
+			recordsAction,
+		)
 		if err != nil {
-			return fmt.Errorf("visit state error: %w", err)
+			return nil, fmt.Errorf("visit state error: %w", err)
+		}
+		if isEcommerceGoalEvent(evt) && !state.EcommerceCartKnown {
+			if state.EcommerceCart != nil {
+				state.EcommerceCartKnown = true
+			} else {
+				if !cartFactsLoaded {
+					return nil, fmt.Errorf("ecommerce cart fact source is required for uncached visit %d", state.IDVisit)
+				}
+				state.EcommerceCart = cloneEcommerceCartState(cartFacts[state.IDVisit])
+				state.EcommerceCartKnown = true
+			}
 		}
 
 		// 从预获取的 actionMap 中查找 action refs（无 Redis 调用）
 		refs := m.lookupActionRefs(evt, actionMap)
 
-		// Set initial fields on new visit OR if enrichment fields are not yet set
-		// This handles: device detection, GeoIP, referrer, visitor_localtime
-		// Also regenerate ConfigID if missing (for visits created before this fix)
-		shouldSetInitialFields := isNewVisit || state.ConfigBrowserName == "" || state.ConfigID == "" || state.LocationCountry == ""
+		// 新 visit，或 Redis 里的旧 visit 尚未锁存过初始字段时，执行一次富化写入。
+		// 用 InitialFieldsSet 锁存而非判断某个富化结果是否为空：后者在 GeoIP/UA 解析
+		// 失败时永远成立，会让每个 hit 都重跑 SetInitialFields，把首次归因覆盖成末次归因。
+		shouldSetInitialFields := isNewVisit || !state.InitialFieldsSet
 		if shouldSetInitialFields {
 			enriched := &cache.EnrichedFields{
 				// Device detection
@@ -232,12 +399,6 @@ func (m *MultiTableSink) Insert(ctx context.Context, events []model.Event) error
 			)
 		}
 
-		// Update UserID if not set initially but provided in subsequent request
-		// This handles the case where first request has no uid but later requests do
-		if state.UserID == "" && evt.UserID != "" {
-			state.UserID = evt.UserID
-		}
-
 		// Capture previous action refs BEFORE updating state
 		// PHP Matomo: idReferrerActionUrl = visit_exit_idaction_url (from previous action)
 		// For first action in visit, refs should be nil (no previous action)
@@ -247,30 +408,16 @@ func (m *MultiTableSink) Insert(ctx context.Context, events []model.Event) error
 		// Calculate time spent on previous action (before updating state)
 		var timeSpent int
 		if !isNewVisit {
-			// 保存上一条动作的信息，用于 Partial Update
-			prevIDLinkVA := state.LastIDLinkVA
-			prevLinkServerTime := state.LastLinkServerTime // 上一条 link 行的精确 server_time
-			prevActionTime := state.LastActionTime         // 旧状态回退用
-
-			timeSpent, err = m.visitStore.Update(
-				ctx,
+			timeSpent = m.visitStore.UpdateCandidate(
 				state,
 				evt.EventTime,
+				recordsAction,
 				isEvent,
 				isPageview,
 				isSearch,
 				refs.urlID,
 				refs.nameID,
 			)
-			if err != nil {
-				return fmt.Errorf("visit update error: %w", err)
-			}
-
-			// 如果有上一条动作，添加 Partial Update 回写 time_spent
-			// 注意：即使 timeSpent = 0 也需要写入，表示用户没有停留（快速点击）
-			if u, ok := linkTimeSpentUpdateFrom(prevIDLinkVA, prevLinkServerTime, prevActionTime, timeSpent); ok {
-				timeSpentUpdates = append(timeSpentUpdates, u)
-			}
 		} else {
 			// For new visits, just save the initial state
 			if isPageview {
@@ -279,92 +426,252 @@ func (m *MultiTableSink) Insert(ctx context.Context, events []model.Event) error
 			if isSearch {
 				state.TotalSearches = 1
 			}
-			state.LastActionURLRef = refs.urlID
-			state.LastActionNameRef = refs.nameID
-			// Set entry and exit actions for first action of new visit (only if IDs are valid)
-			if refs.urlID != nil {
-				state.EntryActionURL = refs.urlID
-				state.ExitActionURL = refs.urlID
-			}
-			if refs.nameID != nil {
-				state.EntryActionName = refs.nameID
-				state.ExitActionName = refs.nameID
-			}
-			if err := m.visitStore.Save(ctx, state); err != nil {
-				return fmt.Errorf("visit save error: %w", err)
+			if recordsAction {
+				state.LastActionURLRef = refs.urlID
+				state.LastActionNameRef = refs.nameID
+				// Set entry and exit actions for first action of new visit (only if IDs are valid)
+				if refs.urlID != nil {
+					state.EntryActionURL = refs.urlID
+					state.ExitActionURL = refs.urlID
+				}
+				if refs.nameID != nil {
+					state.EntryActionName = refs.nameID
+					state.ExitActionName = refs.nameID
+				}
 			}
 		}
 
 		// Build visit row from state
 		vr := buildVisitRowFromState(state)
 		visitRows[state.IDVisit] = vr
+		visitEventIDs[state.IDVisit] = appendUniqueEventID(visitEventIDs[state.IDVisit], evt.EventID)
 
 		// Build link row with proper references
 		// Pass captured prevURLRef/prevNameRef instead of current state values
-		lr := buildLinkRowWithState(evt, refs, state, timeSpent, isPageview, prevURLRef, prevNameRef)
-		linkRows = append(linkRows, lr)
+		if recordsAction {
+			lr := buildLinkRowWithState(evt, refs, state, timeSpent, isPageview, prevURLRef, prevNameRef)
+			linkRows = append(linkRows, lr)
+			linkRowEventIDs = append(linkRowEventIDs, []string{evt.EventID})
 
-		// Update last action link ID + its exact server_time in visit state.
-		// 两者必须成对更新：回填用 LastLinkServerTime 精确命中分区主键 (idlink_va, server_time)。
-		state.LastIDLinkVA = &lr.LinkID
-		state.LastLinkServerTime = lr.ServerTime
-		// Note: Will be saved to Redis after all conversions are processed
+			// Keep the latest link identity in the absolute visit state.
+			state.LastIDLinkVA = &lr.LinkID
+		}
 
-		// Process conversions if conversion writer is configured
-		if m.conversionWriter != nil && (evt.GoalID != nil || evt.EcommerceID != "") {
-			converted, err := m.conversionWriter.ProcessConversions(ctx, evt, state)
+		// Build conversion candidates without writing. Automatic Goal matching is
+		// skipped when this hit is already an explicit/ecommerce conversion.
+		if m.conversionWriter != nil {
+			candidate, err := m.buildEventConversions(ctx, evt, state, goalsBySite[evt.SiteID], actionMap)
 			if err != nil {
-				return fmt.Errorf("process conversions error: %w", err)
+				return nil, fmt.Errorf("build conversion candidate: %w", err)
 			}
-			if converted {
+			conversionRows = append(conversionRows, candidate.rows...)
+			for range candidate.rows {
+				conversionRowEventIDs = append(conversionRowEventIDs, []string{evt.EventID})
+			}
+			conversionItemRows = append(conversionItemRows, candidate.items...)
+			for range candidate.items {
+				conversionItemEventIDs = append(conversionItemEventIDs, []string{evt.EventID})
+			}
+			if len(candidate.rows) > 0 {
+				state.GoalConverted = true
 				// Update visit goal_converted flag
 				vr.GoalConverted = 1
 				visitRows[state.IDVisit] = vr
 			}
+			if candidate.hasOrder {
+				if err := visitBatch.RecordOrder(ctx, state, evt.EventTime); err != nil {
+					return nil, fmt.Errorf("stage ecommerce order state: %w", err)
+				}
+				state.GoalBuyer = 1
+				vr.GoalBuyer = 1
+				visitRows[state.IDVisit] = vr
+			}
 		}
 
-		// Save visit state with updated LastIDLinkVA and GoalBuyer
-		if err := m.visitStore.Save(ctx, state); err != nil {
-			return fmt.Errorf("visit save error: %w", err)
+	}
+
+	publishActionEntries := make([]*cache.ActionEntry, 0, len(actionMap))
+	publishKeys := make(map[cache.ActionFactKey]struct{}, len(actionMap))
+	for _, entry := range actionMap {
+		if entry == nil || !entry.NeedsPublish {
+			continue
+		}
+		key := cache.ActionFactKey{Name: entry.Name, Type: entry.Type}
+		if _, exists := publishKeys[key]; exists {
+			continue
+		}
+		publishKeys[key] = struct{}{}
+		publishActionEntries = append(publishActionEntries, entry)
+	}
+	sort.Slice(publishActionEntries, func(left, right int) bool {
+		if publishActionEntries[left].Type != publishActionEntries[right].Type {
+			return publishActionEntries[left].Type < publishActionEntries[right].Type
+		}
+		return publishActionEntries[left].Name < publishActionEntries[right].Name
+	})
+	frozenVisitRows := make([]visitRow, 0, len(visitRows))
+	for _, row := range visitRows {
+		frozenVisitRows = append(frozenVisitRows, row)
+	}
+	sort.Slice(frozenVisitRows, func(left, right int) bool {
+		return frozenVisitRows[left].VisitID < frozenVisitRows[right].VisitID
+	})
+	frozenVisitEventIDs := make([][]string, 0, len(frozenVisitRows))
+	for _, row := range frozenVisitRows {
+		frozenVisitEventIDs = append(frozenVisitEventIDs, append([]string(nil), visitEventIDs[row.VisitID]...))
+	}
+	prepared := &preparedMultiTableBatch{
+		sink:                   m,
+		actionRows:             newActionRows,
+		actionRowEventIDs:      actionRowEventIDs,
+		visitRows:              frozenVisitRows,
+		visitRowEventIDs:       frozenVisitEventIDs,
+		linkRows:               linkRows,
+		linkRowEventIDs:        linkRowEventIDs,
+		conversionRows:         conversionRows,
+		conversionRowEventIDs:  conversionRowEventIDs,
+		conversionItemRows:     conversionItemRows,
+		conversionItemEventIDs: conversionItemEventIDs,
+		publishActionEntries:   publishActionEntries,
+		visitBatch:             visitBatch,
+		hitCount:               len(events),
+		orderKeys:              orderKeysForEvents(events),
+	}
+	prepared.eventIDs = make([]string, 0, len(events))
+	for _, event := range events {
+		prepared.eventIDs = append(prepared.eventIDs, event.EventID)
+	}
+	if err := prepared.freezeStreamLoads(); err != nil {
+		return nil, err
+	}
+	return prepared, nil
+}
+
+func (p *preparedMultiTableBatch) Write(ctx context.Context) error {
+	if p == nil || p.sink == nil {
+		return nil
+	}
+	if p.hitCount == 0 && !p.HasStorageWrites() {
+		return nil
+	}
+	m := p.sink
+	if m.recoveryStore != nil {
+		if p.recoveryRecord == nil {
+			return fmt.Errorf("Stream Load recovery record was not frozen")
+		}
+		if !p.recoverySaved.Load() {
+			if err := m.recoveryStore.save(ctx, p.recoveryRecord); err != nil {
+				return err
+			}
+			p.recoverySaved.Store(true)
 		}
 	}
-
-	// 并行写入多表（性能优化：3 表并行 → 1 次等待）
-	g, gCtx := errgroup.WithContext(ctx)
-
-	// Insert new actions
-	if len(newActionRows) > 0 {
-		rows := newActionRows // 捕获变量
-		g.Go(func() error {
-			return m.insertActions(gCtx, rows)
-		})
+	if p.useStreamLoad {
+		if err := p.writeStreamLoads(ctx); err != nil {
+			return err
+		}
+	} else {
+		var g errgroup.Group
+		if len(p.actionRows) > 0 {
+			g.Go(func() error { return m.insertActions(ctx, p.actionRows) })
+		}
+		if len(p.visitRows) > 0 {
+			g.Go(func() error { return m.insertVisits(ctx, p.visitRows) })
+		}
+		if len(p.linkRows) > 0 {
+			g.Go(func() error { return m.insertLinks(ctx, p.linkRows) })
+		}
+		if m.conversionWriter != nil && len(p.conversionRows) > 0 {
+			g.Go(func() error { return m.conversionWriter.insertConversions(ctx, p.conversionRows) })
+			g.Go(func() error { return m.conversionWriter.insertConversionOrders(ctx, p.conversionRows) })
+		}
+		if m.conversionWriter != nil && len(p.conversionItemRows) > 0 {
+			g.Go(func() error { return m.conversionWriter.insertConversionItems(ctx, p.conversionItemRows) })
+		}
+		if err := g.Wait(); err != nil {
+			return err
+		}
 	}
-
-	// Insert/update visits
-	if len(visitRows) > 0 {
-		rows := visitRows // 捕获变量
-		g.Go(func() error {
-			return m.insertVisits(gCtx, rows)
-		})
+	if m.recoveryStore != nil {
+		if err := m.recoveryStore.publishAndDelete(ctx, p.recoveryRecord); err != nil {
+			return err
+		}
+		p.commitOrderReservations()
+		return nil
 	}
-
-	// Insert links
-	if len(linkRows) > 0 {
-		rows := linkRows // 捕获变量
-		g.Go(func() error {
-			return m.insertLinks(gCtx, rows)
-		})
+	if err := m.actionCache.PublishBatch(ctx, p.publishActionEntries); err != nil {
+		return fmt.Errorf("publish action state: %w", err)
 	}
-
-	// Partial Update: 更新上一条记录的 time_spent
-	if len(timeSpentUpdates) > 0 {
-		updates := timeSpentUpdates // 捕获变量
-		g.Go(func() error {
-			return m.updateLinkTimeSpent(gCtx, updates)
-		})
+	if p.visitBatch != nil {
+		if err := p.visitBatch.Publish(ctx); err != nil {
+			return fmt.Errorf("publish visit state: %w", err)
+		}
 	}
+	p.commitOrderReservations()
+	return nil
+}
 
-	return g.Wait()
+func (m *MultiTableSink) releaseOrderReservation(event model.Event) {
+	if m == nil || m.orderGuard == nil {
+		return
+	}
+	if key, ok := orderKeyForEvent(event); ok {
+		m.orderGuard.Release(key)
+	}
+}
+
+func (p *preparedMultiTableBatch) commitOrderReservations() {
+	if p == nil || p.sink == nil || p.sink.orderGuard == nil {
+		return
+	}
+	for _, key := range p.orderKeys {
+		p.sink.orderGuard.Commit(key)
+	}
+}
+
+func orderKeysForEvents(events []model.Event) []tracker.OrderKey {
+	unique := make(map[tracker.OrderKey]struct{})
+	for _, event := range events {
+		if key, ok := orderKeyForEvent(event); ok {
+			unique[key] = struct{}{}
+		}
+	}
+	keys := make([]tracker.OrderKey, 0, len(unique))
+	for key := range unique {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(left, right int) bool {
+		if keys[left].SiteID != keys[right].SiteID {
+			return keys[left].SiteID < keys[right].SiteID
+		}
+		return keys[left].OrderID < keys[right].OrderID
+	})
+	return keys
+}
+
+func orderKeyForEvent(event model.Event) (tracker.OrderKey, bool) {
+	if event.GoalID == nil || *event.GoalID != 0 || !event.HasEcommerceOrder() {
+		return tracker.OrderKey{}, false
+	}
+	return tracker.OrderKey{SiteID: event.SiteID, OrderID: event.EcommerceID}, true
+}
+
+func (p *preparedMultiTableBatch) HasStorageWrites() bool {
+	if p == nil {
+		return false
+	}
+	if p.useStreamLoad {
+		return len(p.streamWrites) > 0
+	}
+	return len(p.actionRows) > 0 || len(p.visitRows) > 0 || len(p.linkRows) > 0 ||
+		len(p.conversionRows) > 0 || len(p.conversionItemRows) > 0
+}
+
+func (p *preparedMultiTableBatch) RetainedHitCount() int {
+	if p == nil {
+		return 0
+	}
+	return p.hitCount
 }
 
 type actionRow struct {
@@ -497,29 +804,20 @@ type linkRow struct {
 	CustomDimension5 string
 
 	// Product tracking (8 fields)
-	ProductSKU      *int64
-	ProductName     *int64
-	ProductCat      *int64
-	ProductCat2     *int64
-	ProductCat3     *int64
-	ProductCat4     *int64
-	ProductCat5     *int64
-	ProductPrice    *float64
+	ProductSKU   *int64
+	ProductName  *int64
+	ProductCat   *int64
+	ProductCat2  *int64
+	ProductCat3  *int64
+	ProductCat4  *int64
+	ProductCat5  *int64
+	ProductPrice *float64
 
 	// Content tracking (4 fields)
 	ContentInteraction *int64
 	ContentName        *int64
 	ContentPiece       *int64
 	ContentTarget      *int64
-}
-
-// linkTimeSpentUpdate 用于 Partial Update 更新上一条记录的 time_spent
-type linkTimeSpentUpdate struct {
-	IDLinkVA int64
-	// ServerTime 是上一条动作的 server_time（=其存储值）。log_link 按天分区后，
-	// PRIMARY KEY 含 server_time，partial update 必须带上它才能路由到正确的日分区。
-	ServerTime time.Time
-	TimeSpent  int
 }
 
 type actionRefs struct {
@@ -532,13 +830,13 @@ type actionRefs struct {
 	searchID   *int64
 
 	// Product tracking IDs
-	productSKU   *int64
-	productName  *int64
-	productCat   *int64
-	productCat2  *int64
-	productCat3  *int64
-	productCat4  *int64
-	productCat5  *int64
+	productSKU  *int64
+	productName *int64
+	productCat  *int64
+	productCat2 *int64
+	productCat3 *int64
+	productCat4 *int64
+	productCat5 *int64
 
 	// Content tracking IDs
 	contentInteraction *int64
@@ -703,66 +1001,15 @@ func (m *MultiTableSink) collectAllActionsBatch(ctx context.Context, events []mo
 	// 收集所有事件的所有 actions
 	var allActions []cache.ActionRequest
 	for _, evt := range events {
-		if evt.URL != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.URL, Type: cache.ActionTypeURL})
+		requests, err := m.actionRequestsForEvent(evt)
+		if err != nil {
+			return nil, nil, err
 		}
-		if evt.ActionName != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.ActionName, Type: cache.ActionTypePageTitle})
-		}
-		if evt.EventCategory != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.EventCategory, Type: cache.ActionTypeEventCategory})
-		}
-		if evt.EventAction != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.EventAction, Type: cache.ActionTypeEventAction})
-		}
-		if evt.LinkURL != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.LinkURL, Type: cache.ActionTypeOutlink})
-		}
-		if evt.DownloadURL != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.DownloadURL, Type: cache.ActionTypeDownload})
-		}
-		if evt.SearchKeyword != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.SearchKeyword, Type: cache.ActionTypeSiteSearch})
-		}
-
-		// Product tracking
-		if evt.ProductSKU != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.ProductSKU, Type: cache.ActionTypeEcommerceSKU})
-		}
-		if evt.ProductName != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.ProductName, Type: cache.ActionTypeEcommerceName})
-		}
-		if evt.ProductCategory != "" {
-			// Support CSV-separated categories (up to 5 levels)
-			categories := strings.Split(evt.ProductCategory, ",")
-			for i, cat := range categories {
-				if i >= 5 {
-					break
-				}
-				cat = strings.TrimSpace(cat)
-				if cat != "" {
-					allActions = append(allActions, cache.ActionRequest{Name: cat, Type: cache.ActionTypeEcommerceCat})
-				}
-			}
-		}
-
-		// Content tracking
-		if evt.ContentInteraction != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.ContentInteraction, Type: cache.ActionTypeContentInteraction})
-		}
-		if evt.ContentName != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.ContentName, Type: cache.ActionTypeContentName})
-		}
-		if evt.ContentPiece != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.ContentPiece, Type: cache.ActionTypeContentPiece})
-		}
-		if evt.ContentTarget != "" {
-			allActions = append(allActions, cache.ActionRequest{Name: evt.ContentTarget, Type: cache.ActionTypeContentTarget})
-		}
+		allActions = append(allActions, requests...)
 	}
 
 	// 一次 Pipeline 调用获取所有 action IDs
-	actionMap, newEntries, err := m.actionCache.GetOrCreateBatchPipelined(ctx, allActions)
+	actionMap, newEntries, err := m.actionCache.ResolveBatchPipelined(ctx, allActions)
 	if err != nil {
 		return nil, nil, fmt.Errorf("action batch pipeline failed: %w", err)
 	}
@@ -780,6 +1027,93 @@ func (m *MultiTableSink) collectAllActionsBatch(ctx context.Context, events []mo
 	}
 
 	return actionMap, newRows, nil
+}
+
+func (m *MultiTableSink) actionRequestsForEvent(evt model.Event) ([]cache.ActionRequest, error) {
+	if evt.IsPing {
+		return nil, nil
+	}
+	requests := make([]cache.ActionRequest, 0, 16)
+	add := func(name string, actionType int) {
+		if name != "" {
+			requests = append(requests, cache.ActionRequest{Name: name, Type: actionType})
+		}
+	}
+	if !isActionlessConversionEvent(evt) {
+		add(evt.URL, cache.ActionTypeURL)
+		add(evt.ActionName, cache.ActionTypePageTitle)
+		add(evt.EventCategory, cache.ActionTypeEventCategory)
+		add(evt.EventAction, cache.ActionTypeEventAction)
+		add(evt.LinkURL, cache.ActionTypeOutlink)
+		add(evt.DownloadURL, cache.ActionTypeDownload)
+		add(evt.SearchKeyword, cache.ActionTypeSiteSearch)
+		add(evt.ProductSKU, cache.ActionTypeEcommerceSKU)
+		add(evt.ProductName, cache.ActionTypeEcommerceName)
+		if evt.ProductCategory != "" {
+			for index, category := range strings.Split(evt.ProductCategory, ",") {
+				if index >= 5 {
+					break
+				}
+				add(strings.TrimSpace(category), cache.ActionTypeEcommerceCat)
+			}
+		}
+		add(evt.ContentInteraction, cache.ActionTypeContentInteraction)
+		add(evt.ContentName, cache.ActionTypeContentName)
+		add(evt.ContentPiece, cache.ActionTypeContentPiece)
+		add(evt.ContentTarget, cache.ActionTypeContentTarget)
+	}
+	if m.conversionWriter != nil && evt.EcommerceItems != "" {
+		items, err := parseEcommerceItems(evt.EcommerceItems)
+		if err != nil {
+			return nil, fmt.Errorf("parse ecommerce items: %w", err)
+		}
+		for _, item := range items {
+			add(item.SKU, cache.ActionTypeEcommerceSKU)
+			add(item.Name, cache.ActionTypeEcommerceName)
+			for index, category := range item.Categories {
+				if index >= 5 {
+					break
+				}
+				add(category, cache.ActionTypeEcommerceCat)
+			}
+		}
+	}
+	return requests, nil
+}
+
+func (m *MultiTableSink) mapActionRowsToEvents(
+	events []model.Event,
+	actionMap map[string]*cache.ActionEntry,
+	rows []actionRow,
+) ([][]string, error) {
+	eventsByActionID := make(map[int64][]string, len(rows))
+	for _, event := range events {
+		requests, err := m.actionRequestsForEvent(event)
+		if err != nil {
+			return nil, err
+		}
+		for _, request := range requests {
+			entry := actionMap[fmt.Sprintf("%s:%d", request.Name, request.Type)]
+			if entry == nil {
+				return nil, fmt.Errorf("resolved action %q type %d is missing", request.Name, request.Type)
+			}
+			eventsByActionID[entry.ID] = appendUniqueEventID(eventsByActionID[entry.ID], event.EventID)
+		}
+	}
+	result := make([][]string, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, append([]string(nil), eventsByActionID[row.ID]...))
+	}
+	return result, nil
+}
+
+func appendUniqueEventID(eventIDs []string, eventID string) []string {
+	for _, existing := range eventIDs {
+		if existing == eventID {
+			return eventIDs
+		}
+	}
+	return append(eventIDs, eventID)
 }
 
 // lookupActionRefs 从预获取的 actionMap 中查找单个事件的 action refs
@@ -1035,24 +1369,8 @@ func buildLinkRowWithState(evt model.Event, refs actionRefs, state *cache.VisitS
 	lr.TimeDOMCompletion = evt.TimeDOMCompletion
 	lr.TimeOnLoad = evt.TimeOnLoad
 
-	// Set custom dimensions (action scope)
-	if evt.CustomDimensions != nil {
-		if val, ok := evt.CustomDimensions[1]; ok {
-			lr.CustomDimension1 = val
-		}
-		if val, ok := evt.CustomDimensions[2]; ok {
-			lr.CustomDimension2 = val
-		}
-		if val, ok := evt.CustomDimensions[3]; ok {
-			lr.CustomDimension3 = val
-		}
-		if val, ok := evt.CustomDimensions[4]; ok {
-			lr.CustomDimension4 = val
-		}
-		if val, ok := evt.CustomDimensions[5]; ok {
-			lr.CustomDimension5 = val
-		}
-	}
+	// Action-scope Custom Dimensions are outside the supported contract until
+	// the site-scoped dimension configuration and PHP scope rules are loaded.
 
 	// Set product tracking fields
 	lr.ProductSKU = refs.productSKU
@@ -1101,7 +1419,7 @@ func (m *MultiTableSink) insertActions(ctx context.Context, rows []actionRow) er
 	cols := []string{"idaction", "name", "hash", "type", "url_prefix"}
 	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
-	var args []interface{}
+	var args []any
 	for _, r := range rows {
 		placeholders = append(placeholders, valuePlaceholder)
 		args = append(args, r.ID, r.Name, r.Hash, r.Type, r.URLPrefix)
@@ -1111,7 +1429,7 @@ func (m *MultiTableSink) insertActions(ctx context.Context, rows []actionRow) er
 	return err
 }
 
-func (m *MultiTableSink) insertVisits(ctx context.Context, rows map[int64]visitRow) error {
+func (m *MultiTableSink) insertVisits(ctx context.Context, rows []visitRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -1157,12 +1475,12 @@ func (m *MultiTableSink) insertVisits(ctx context.Context, rows map[int64]visitR
 	// Build placeholder - all VARCHAR columns now, no UNHEX needed
 	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
-	var args []interface{}
+	var args []any
 	for _, r := range rows {
 		placeholders = append(placeholders, valuePlaceholder)
 		// For VARCHAR columns, store hex strings directly (not binary)
-		visitorHex := VisitorIDOrNil(r.VisitorID) // 16-char hex string
-		configHex := ConfigIDOrNil(r.ConfigID)   // Browser fingerprint (MD5-based)
+		visitorHex := VisitorIDOrNil(r.VisitorID)   // 16-char hex string
+		configHex := ConfigIDOrNil(r.ConfigID)      // Browser fingerprint (MD5-based)
 		locationIP := IPToStringOrNil(r.LocationIP) // IP as string
 
 		// profilable: 1 if visitor has cookie, 0 otherwise
@@ -1173,7 +1491,7 @@ func (m *MultiTableSink) insertVisits(ctx context.Context, rows map[int64]visitR
 
 		// Convert entry/exit action pointers to values or nil
 		// MySQL driver may have issues with *int64 pointers
-		var entryName, entryURL, exitName, exitURL interface{}
+		var entryName, entryURL, exitName, exitURL any
 		if r.EntryActionName != nil {
 			entryName = *r.EntryActionName
 		}
@@ -1270,7 +1588,7 @@ func (m *MultiTableSink) insertLinks(ctx context.Context, rows []linkRow) error 
 	// Build placeholder - VARCHAR columns, no UNHEX needed
 	valuePlaceholder := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 	var placeholders []string
-	var args []interface{}
+	var args []any
 	for _, r := range rows {
 		placeholders = append(placeholders, valuePlaceholder)
 		// For VARCHAR columns, store hex strings directly
@@ -1315,52 +1633,6 @@ func (m *MultiTableSink) insertLinks(ctx context.Context, rows []linkRow) error 
 	return err
 }
 
-// updateLinkTimeSpent 使用 Partial Update 更新上一条记录的 time_spent
-// StarRocks PRIMARY KEY 表支持 Upsert：只需提供主键 + 要更新的列
-func (m *MultiTableSink) updateLinkTimeSpent(ctx context.Context, updates []linkTimeSpentUpdate) error {
-	if len(updates) == 0 {
-		return nil
-	}
-	stmt, args := buildLinkTimeSpentUpsert(m.logLinkTable, updates)
-	_, err := m.db.db.ExecContext(ctx, stmt, args...)
-	return err
-}
-
-// buildLinkTimeSpentUpsert 构造 time_spent 回填的 partial-update UPSERT 语句与参数。
-// 必须带上 server_time（分区列）：log_link 按天分区后 PRIMARY KEY 含 server_time，
-// 只有携带它，StarRocks 才能把 partial update 路由到目标行所在的日分区；
-// 否则回填会静默失效或产生重复行。server_time 传上一条动作的存储值即可精确命中主键。
-func buildLinkTimeSpentUpsert(table string, updates []linkTimeSpentUpdate) (string, []interface{}) {
-	cols := []string{"idlink_va", "server_time", "time_spent"}
-	valuePlaceholder := "(?,?,?)"
-	placeholders := make([]string, 0, len(updates))
-	args := make([]interface{}, 0, len(updates)*len(cols))
-	for _, u := range updates {
-		placeholders = append(placeholders, valuePlaceholder)
-		args = append(args, u.IDLinkVA, u.ServerTime, u.TimeSpent)
-	}
-	stmt := fmt.Sprintf("INSERT INTO %s (%s) VALUES %s",
-		table, strings.Join(cols, ","), strings.Join(placeholders, ","))
-	return stmt, args
-}
-
-// linkTimeSpentUpdateFrom 构造上一条动作的 time_spent 回填(带是否发出的标志)。
-// 关键:回填的 server_time 必须等于该 link 行"实际写入的 server_time"(prevLinkServerTime,
-// = evt.EventTime),才能精确命中分区表主键 (idlink_va, server_time) 做原地更新;
-// 绝不能用 LastActionTime——它会被心跳 ping(UpdatePing)和并发同访客请求推后几毫秒,
-// 命中不到主键就会插入 idvisit=0 幻影行。prevLinkServerTime 为零时(部署前持久化、
-// 尚无该字段的旧状态)回退到 lastActionTime,保持旧行为、不引入回归。
-func linkTimeSpentUpdateFrom(prevIDLinkVA *int64, prevLinkServerTime, lastActionTime time.Time, timeSpent int) (linkTimeSpentUpdate, bool) {
-	st := prevLinkServerTime
-	if st.IsZero() {
-		st = lastActionTime
-	}
-	if prevIDLinkVA == nil || timeSpent < 0 || st.IsZero() {
-		return linkTimeSpentUpdate{}, false
-	}
-	return linkTimeSpentUpdate{IDLinkVA: *prevIDLinkVA, ServerTime: st, TimeSpent: timeSpent}, true
-}
-
 // defaultIP returns "0.0.0.0" if ip is empty, matching PHP Matomo behavior.
 // This ensures location_ip is never NULL in StarRocks (NOT NULL constraint).
 func defaultIP(ip string) string {
@@ -1369,7 +1641,3 @@ func defaultIP(ip string) string {
 	}
 	return ip
 }
-
-
-
-

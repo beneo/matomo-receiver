@@ -6,17 +6,24 @@ import (
 	"errors"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/beneo/matomo-receiver/internal/model"
 	"github.com/beneo/matomo-receiver/internal/tracker/dto"
 )
+
+// EnrichFunc is a function that enriches a parsed request with device detection, GeoIP, etc.
+type EnrichFunc func(req *ParsedRequest)
+
+// HitProcessor runs the shared Single/Bulk intake path for one hit.
+type HitProcessor func(ctx context.Context, req *RequestMeta) (model.Event, error)
 
 // BulkHandler handles bulk tracking requests.
 // Implements PHP plugins/BulkTracking behavior.
 type BulkHandler struct {
 	parser           RequestParser
 	defaultSendImage bool
+	enrichFunc       EnrichFunc
+	hitProcessor     HitProcessor
 }
 
 // NewBulkHandler creates a new bulk handler.
@@ -27,13 +34,25 @@ func NewBulkHandler(parser RequestParser, defaultSendImage bool) *BulkHandler {
 	}
 }
 
+// SetEnrichFunc sets the enrichment function for parsed requests.
+func (h *BulkHandler) SetEnrichFunc(fn EnrichFunc) {
+	h.enrichFunc = fn
+}
+
+// SetHitProcessor sets the shared intake path used by production Bulk hits.
+func (h *BulkHandler) SetHitProcessor(fn HitProcessor) {
+	h.hitProcessor = fn
+}
+
 // BulkResult contains the result of processing a bulk request.
 type BulkResult struct {
-	Events    []model.Event
-	SendImage bool
-	Tracked   int      // Number of successfully parsed requests
-	Invalid   int      // Number of skipped/invalid requests
-	Errors    []string // Error messages for invalid requests (for debugging)
+	Events         []model.Event
+	SendImage      bool
+	TokenAuth      string
+	Tracked        int      // Number of successfully parsed requests
+	Invalid        int      // Number of skipped/invalid requests
+	InvalidIndices []int    // Original positions of skipped/invalid requests
+	Errors         []string // Error messages for invalid requests (for debugging)
 }
 
 // Process handles a bulk tracking request.
@@ -49,24 +68,26 @@ func (h *BulkHandler) Process(ctx context.Context, req *RequestMeta) (*BulkResul
 	}
 
 	result := &BulkResult{
-		Events:    make([]model.Event, 0, len(body.Requests)),
-		SendImage: body.ShouldSendImage(h.defaultSendImage),
-		Errors:    make([]string, 0),
-	}
-
-	// Parse sent_at for default time (PHP: uses this as fallback timestamp)
-	var defaultTime time.Time
-	if body.SentAt != "" {
-		if sentAt, err := time.ParseInLocation("2006-01-02 15:04:05", body.SentAt, time.Local); err == nil {
-			defaultTime = sentAt
-		}
+		Events:         make([]model.Event, 0, len(body.Requests)),
+		SendImage:      body.ShouldSendResponse(),
+		TokenAuth:      body.TokenAuth,
+		InvalidIndices: make([]int, 0),
+		Errors:         make([]string, 0),
 	}
 
 	for i, r := range body.Requests {
-		evt, requestSendImage, err := h.processRequest(ctx, req, r, defaultTime, &body)
+		evt, _, err := h.processRequest(ctx, req, r, &body)
 		if err != nil {
+			if errors.Is(err, errIntakeUnavailable) {
+				return result, err
+			}
+			if errors.Is(err, errHitExcluded) {
+				result.Tracked++
+				continue
+			}
 			// PHP behavior: skip invalid requests, don't fail entire batch
 			result.Invalid++
+			result.InvalidIndices = append(result.InvalidIndices, i)
 			result.Errors = append(result.Errors,
 				formatBulkError(i, r, err))
 			continue
@@ -74,16 +95,6 @@ func (h *BulkHandler) Process(ctx context.Context, req *RequestMeta) (*BulkResul
 
 		result.Events = append(result.Events, evt)
 		result.Tracked++
-
-		// Per-request send_image=1 overrides bulk-level setting
-		// Note: requestSendImage is nil if not specified, true if send_image=1
-		if requestSendImage != nil && *requestSendImage {
-			result.SendImage = true
-		}
-	}
-
-	if result.Tracked == 0 {
-		return nil, errors.New("no valid requests in bulk payload")
 	}
 
 	return result, nil
@@ -95,7 +106,6 @@ func (h *BulkHandler) processRequest(
 	ctx context.Context,
 	parentReq *RequestMeta,
 	rawRequest string,
-	defaultTime time.Time,
 	bulkBody *dto.BulkRequest,
 ) (model.Event, *bool, error) {
 	// Skip empty requests (PHP tolerance)
@@ -117,18 +127,23 @@ func (h *BulkHandler) processRequest(
 		sendImage = &v
 	}
 
-	// Build RequestMeta for this individual request
-	receivedAt := parentReq.ReceivedAt
-	if !defaultTime.IsZero() {
-		receivedAt = defaultTime
+	// PHP constructs every child Request with the outer token, so it wins over
+	// any token_auth embedded in the child query string.
+	if bulkBody.HasTokenAuth() {
+		values.Set("token_auth", bulkBody.TokenAuth)
 	}
 
+	// Build RequestMeta for this individual request
 	subReq := &RequestMeta{
 		Method:      parentReq.Method,
 		Headers:     parentReq.Headers,
 		QueryParams: values,
 		RemoteIP:    parentReq.RemoteIP,
-		ReceivedAt:  receivedAt,
+		ReceivedAt:  parentReq.ReceivedAt,
+	}
+	if h.hitProcessor != nil {
+		evt, err := h.hitProcessor(ctx, subReq)
+		return evt, sendImage, err
 	}
 
 	// Parse using the strict parser
@@ -137,11 +152,9 @@ func (h *BulkHandler) processRequest(
 		return model.Event{}, sendImage, err
 	}
 
-	// Apply bulk-level token_auth if provided and request doesn't have one
-	// PHP: BulkTracking/Tracker/Requests.php:19-40
-	if bulkBody.HasTokenAuth() && parsed.TokenAuth == "" {
-		parsed.TokenAuth = bulkBody.TokenAuth
-		parsed.IsAuthenticated = true
+	// Enrich request with device detection, GeoIP, referrer (if enrichFunc is set)
+	if h.enrichFunc != nil {
+		h.enrichFunc(parsed)
 	}
 
 	// Convert to model.Event
@@ -189,16 +202,17 @@ func formatBulkError(index int, request string, err error) string {
 }
 
 // IsBulkRequest detects if a request is a bulk tracking request.
-// PHP detects bulk by Content-Type and presence of "requests" in body.
+// PHP detects BulkTracking from the raw body, independent of Content-Type.
 func IsBulkRequest(req *RequestMeta) bool {
-	ct := getHeader(req.Headers, "Content-Type")
-	if !strings.Contains(ct, "application/json") {
-		return false
-	}
 	if len(req.Body) == 0 {
 		return false
 	}
-	// Quick check for "requests" key in JSON
-	return strings.Contains(strings.ToLower(string(req.Body)), `"requests"`)
+	var envelope struct {
+		Requests json.RawMessage `json:"requests"`
+	}
+	if err := json.Unmarshal(req.Body, &envelope); err != nil || len(envelope.Requests) == 0 {
+		return false
+	}
+	var requests []json.RawMessage
+	return json.Unmarshal(envelope.Requests, &requests) == nil && len(requests) > 0
 }
-

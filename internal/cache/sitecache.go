@@ -26,15 +26,21 @@ type SiteConfig struct {
 
 // GoalConfig represents a goal configuration from matomo_goal table.
 type GoalConfig struct {
-	IDGoal        int     `json:"idgoal"`
-	IDSite        int64   `json:"idsite"`
-	Name          string  `json:"name"`
-	MatchType     string  `json:"match_type"` // url, title, event, external_website, file, manually
-	Pattern       string  `json:"pattern"`
-	CaseSensitive bool    `json:"case_sensitive"`
-	Revenue       float64 `json:"revenue"`
-	AllowMultiple bool    `json:"allow_multiple"`
-	Deleted       bool    `json:"deleted"`
+	IDGoal              int     `json:"idgoal"`
+	IDSite              int64   `json:"idsite"`
+	Name                string  `json:"name"`
+	Description         string  `json:"description"`
+	MatchType           string  `json:"match_type"` // url, title, event, external_website, file, manually
+	PatternType         string  `json:"pattern_type"`
+	Pattern             string  `json:"pattern"`
+	CaseSensitive       bool    `json:"case_sensitive"`
+	Revenue             float64 `json:"revenue"`
+	AllowMultiple       bool    `json:"allow_multiple"`
+	EventValueAsRevenue bool    `json:"event_value_as_revenue"`
+	EventCategory       string  `json:"event_category"`
+	EventAction         string  `json:"event_action"`
+	EventName           string  `json:"event_name"`
+	Deleted             bool    `json:"deleted"`
 }
 
 // SiteCacheStore manages site configuration caching in Redis.
@@ -63,7 +69,7 @@ func (s *SiteCacheStore) siteKey(siteID int64) string {
 
 // goalsKey returns the Redis key for site goals.
 func (s *SiteCacheStore) goalsKey(siteID int64) string {
-	return fmt.Sprintf("%s%d:goals", s.keyPrefix, siteID)
+	return fmt.Sprintf("%s%d:goals:v2", s.keyPrefix, siteID)
 }
 
 // GetSite retrieves site configuration from cache.

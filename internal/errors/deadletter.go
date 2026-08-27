@@ -11,24 +11,24 @@ import (
 
 // DeadLetterEntry 死信条目
 type DeadLetterEntry struct {
-	ID        string                 `json:"id"`
-	Event     interface{}            `json:"event"`
-	Error     string                 `json:"error"`
-	Code      string                 `json:"code"`
-	Context   map[string]interface{} `json:"context,omitempty"`
-	Attempts  int                    `json:"attempts"`
-	CreatedAt time.Time              `json:"created_at"`
-	LastError time.Time              `json:"last_error"`
+	ID        string         `json:"id"`
+	Event     any            `json:"event"`
+	Error     string         `json:"error"`
+	Code      string         `json:"code"`
+	Context   map[string]any `json:"context,omitempty"`
+	Attempts  int            `json:"attempts"`
+	CreatedAt time.Time      `json:"created_at"`
+	LastError time.Time      `json:"last_error"`
 }
 
 // DeadLetterQueue 死信队列
 // 用于存储处理失败且不可重试的事件，便于后续人工处理或分析
 type DeadLetterQueue struct {
-	mu       sync.RWMutex
-	entries  []DeadLetterEntry
-	maxSize  int
-	handler  DeadLetterHandler
-	idSeq    int64
+	mu      sync.RWMutex
+	entries []DeadLetterEntry
+	maxSize int
+	handler DeadLetterHandler
+	idSeq   int64
 }
 
 // DeadLetterHandler 死信处理器接口
@@ -58,7 +58,7 @@ func NewDeadLetterQueue(maxSize int, handler DeadLetterHandler) *DeadLetterQueue
 }
 
 // Add 添加死信条目
-func (q *DeadLetterQueue) Add(ctx context.Context, event interface{}, err error, attempts int) {
+func (q *DeadLetterQueue) Add(ctx context.Context, event any, err error, attempts int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 

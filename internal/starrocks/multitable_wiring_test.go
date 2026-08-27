@@ -85,17 +85,14 @@ type recDriver struct{ rec *execRecorder }
 
 func (d recDriver) Open(string) (driver.Conn, error) { return recConn{rec: d.rec}, nil }
 
-// TestBackfillCarriesStoredLinkServerTime_Wiring pins the load-bearing lockstep wiring
-// through the REAL MultiTableSink.Insert loop（幻影行修复的接线测试）:
+// TestMultiTableSinkDoesNotBackfillPreviousLink pins the supported
+// CustomDimensions boundary through the real MultiTableSink.Insert loop:
 //
-//	event1 → link row written with server_time=T1, state.LastLinkServerTime=T1 → Redis Save
-//	(heartbeat ping advances LastActionTime by +3.8ms — the production drift source)
-//	event2 → backfill of event1's link MUST carry exactly T1, not the drifted LastActionTime.
-//
-// Mutation coverage: deleting `state.LastLinkServerTime = lr.ServerTime` in the Insert
-// loop makes prevLinkServerTime zero → fallback to the drifted LastActionTime → this
-// test fails. That is exactly the pre-fix phantom-row (idvisit=0) mechanism.
-func TestBackfillCarriesStoredLinkServerTime_Wiring(t *testing.T) {
+// event1 → one complete link row
+// heartbeat advances LastActionTime
+// event2 → one complete link row carrying time_spent_ref_action
+// no partial UPSERT may target event1.
+func TestMultiTableSinkDoesNotBackfillPreviousLink(t *testing.T) {
 	_ = idgen.Initialize(1) // 可能已由其他测试初始化，忽略错误
 
 	mr := miniredis.RunT(t)
@@ -147,19 +144,60 @@ func TestBackfillCarriesStoredLinkServerTime_Wiring(t *testing.T) {
 	}
 
 	backfills := rec.find("(idlink_va,server_time,time_spent)")
-	if len(backfills) != 1 {
-		t.Fatalf("expected exactly 1 time_spent backfill exec, got %d", len(backfills))
+	if len(backfills) != 0 {
+		t.Fatalf("unsupported previous-link time_spent backfill count = %d, want 0", len(backfills))
 	}
-	args := backfills[0].args
-	if len(args) != 3 {
-		t.Fatalf("backfill should bind 3 args, got %d: %v", len(args), args)
+	linkWrites := rec.find("INSERT INTO matomo_log_link_visit_action (idlink_va,idsite")
+	if len(linkWrites) != 2 {
+		t.Fatalf("complete link write count = %d, want 2", len(linkWrites))
 	}
-	got, ok := args[1].Value.(time.Time)
-	if !ok {
-		t.Fatalf("backfill server_time arg is not time.Time: %T", args[1].Value)
+	if len(linkWrites[1].args) <= 14 {
+		t.Fatalf("second link args too short: %d", len(linkWrites[1].args))
 	}
-	if !got.Equal(t1) {
-		t.Fatalf("backfill server_time must equal the STORED link server_time %v; got %v (drifted LastActionTime=%v) — phantom-row regression",
-			t1, got, t1.Add(3800*time.Microsecond))
+	if got, want := linkWrites[1].args[14].Value, int64(89); got != want {
+		t.Fatalf("second link time_spent_ref_action = %v, want %d", got, want)
+	}
+}
+
+func TestMultiTableSinkDoesNotWriteUnconfiguredActionDimensionsToLink(t *testing.T) {
+	_ = idgen.Initialize(1)
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	visitStore := cache.NewVisitStateStoreWithClient(rdb, 30*time.Minute, nil)
+	actionCache := cache.NewActionCacheWithClient(rdb, 24*time.Hour)
+	recorder := &execRecorder{}
+	db := sql.OpenDB(recConnector{rec: recorder})
+	t.Cleanup(func() { _ = db.Close() })
+	sink := NewMultiTableSink(
+		&Client{db: db},
+		"matomo_log_visit",
+		"matomo_log_action",
+		"matomo_log_link_visit_action",
+		visitStore,
+		actionCache,
+	)
+
+	if err := sink.Insert(t.Context(), []model.Event{{
+		EventID:          "unconfigured-action-dimensions",
+		SiteID:           1,
+		EventType:        "pageview",
+		ActionName:       "No action dimensions",
+		URL:              "https://example.test/dimensions",
+		VisitorID:        "1122334455667788",
+		EventTime:        time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC),
+		CustomDimensions: map[int]string{1: "must-not-be-written", 5: "must-not-be-written"},
+	}}); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	writes := recorder.find("INSERT INTO matomo_log_link_visit_action (idlink_va,idsite")
+	if len(writes) != 1 || len(writes[0].args) < 5 {
+		t.Fatalf("link writes = %+v, want one full row", writes)
+	}
+	for index, arg := range writes[0].args[len(writes[0].args)-5:] {
+		if arg.Value != nil {
+			t.Fatalf("link custom_dimension_%d = %v, want NULL without action-scope site config", index+1, arg.Value)
+		}
 	}
 }

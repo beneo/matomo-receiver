@@ -88,7 +88,3 @@ func TestMultiTableSinkInsertBasic(t *testing.T) {
 	// Full integration requires Redis
 	t.Skip("Integration test requires Redis - run with docker-compose")
 }
-
-
-
-

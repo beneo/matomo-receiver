@@ -2,8 +2,11 @@ package cache
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"hash/crc32"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +22,7 @@ const (
 	ActionIDCounterKey = "action:id_counter"
 	// DefaultActionTTL is the default TTL for action cache entries.
 	DefaultActionTTL = 24 * time.Hour
+	actionKeyVersion = "v2"
 )
 
 // URL Prefix constants matching PHP Matomo's PageUrl::$urlPrefixMap
@@ -96,8 +100,9 @@ const (
 
 // ActionCache manages action ID lookups and generation in Redis.
 type ActionCache struct {
-	redis *redis.Client
-	ttl   time.Duration
+	redis      *redis.Client
+	ttl        time.Duration
+	factSource ActionFactSource
 }
 
 // NewActionCache creates a new action cache.
@@ -124,12 +129,13 @@ func NewActionCacheWithClient(client *redis.Client, ttl time.Duration) *ActionCa
 
 // ActionEntry represents an action to be inserted into log_action.
 type ActionEntry struct {
-	ID        int64
-	Name      string
-	Hash      int64
-	Type      int
-	URLPrefix *int
-	IsNew     bool // true if this is a new entry that needs to be inserted
+	ID           int64
+	Name         string
+	Hash         int64
+	Type         int
+	URLPrefix    *int
+	IsNew        bool // true if this is a new entry that needs to be inserted
+	NeedsPublish bool // true if the mapping is not yet visible in Redis
 }
 
 // ActionRequest 表示一个待处理的 action 请求（用于批量 Pipeline 操作）
@@ -139,17 +145,77 @@ type ActionRequest struct {
 	URLPrefix *int
 }
 
-// hashAction computes CRC32 hash of the action name, matching PHP's crc32().
-// PHP crc32() returns a signed 32-bit integer, which can be negative.
-// We replicate this behavior by converting uint32 to int32, then to int64.
-func hashAction(name string) int64 {
-	crc := crc32.ChecksumIEEE([]byte(name))  // uint32
-	return int64(int32(crc))                 // convert to signed int32, then extend to int64
+// ActionFactKey is the exact StarRocks action identity. Hashes may narrow a
+// query but are never sufficient identity because CRC32 collisions exist.
+type ActionFactKey struct {
+	Name string
+	Type int
 }
 
-// actionKey generates the Redis key for an action.
+// ActionFactSource resolves exact action identities from durable storage.
+type ActionFactSource interface {
+	FindActions(ctx context.Context, keys []ActionFactKey) (map[ActionFactKey]*ActionEntry, error)
+}
+
+// SetFactSource installs the durable action source used on Redis misses.
+func (c *ActionCache) SetFactSource(source ActionFactSource) {
+	c.factSource = source
+}
+
+// hashAction computes the unsigned 32-bit CRC32 value stored by Matomo's
+// MySQL CRC32() expression. int64 preserves the complete 0..4294967295 range.
+func hashAction(name string) int64 {
+	return int64(crc32.ChecksumIEEE([]byte(name)))
+}
+
+// ActionHash returns Matomo's unsigned CRC32 narrowing hash. It must not be used
+// as action identity without also comparing the complete name and type.
+func ActionHash(name string) int64 {
+	return hashAction(name)
+}
+
+// actionKey is the legacy CRC32+type key. It remains only so old callers and
+// tests can identify stale keys; production resolution never reads it.
 func actionKey(hash int64, actionType int) string {
 	return fmt.Sprintf("%s:%d:%d", ActionKeyPrefix, hash, actionType)
+}
+
+type actionCacheValue struct {
+	ID   int64
+	Name string
+	Type int
+}
+
+func actionIdentityKey(name string, actionType int) string {
+	digest := sha256.Sum256([]byte(name))
+	return fmt.Sprintf("%s:%s:%d:%x", ActionKeyPrefix, actionKeyVersion, actionType, digest)
+}
+
+func encodeActionCacheValue(entry actionCacheValue) string {
+	encodedName := base64.RawStdEncoding.EncodeToString([]byte(entry.Name))
+	return fmt.Sprintf("%d:%d:%s", entry.ID, entry.Type, encodedName)
+}
+
+func decodeActionCacheValue(raw, wantName string, wantType int) (int64, bool) {
+	entry, valid := parseActionCacheValue(raw)
+	if !valid || entry.Type != wantType || entry.Name != wantName {
+		return 0, false
+	}
+	return entry.ID, true
+}
+
+func parseActionCacheValue(raw string) (actionCacheValue, bool) {
+	parts := strings.SplitN(raw, ":", 3)
+	if len(parts) != 3 {
+		return actionCacheValue{}, false
+	}
+	id, idErr := strconv.ParseInt(parts[0], 10, 64)
+	actionType, typeErr := strconv.Atoi(parts[1])
+	nameBytes, nameErr := base64.RawStdEncoding.DecodeString(parts[2])
+	if idErr != nil || id <= 0 || typeErr != nil || actionType <= 0 || nameErr != nil || len(nameBytes) == 0 {
+		return actionCacheValue{}, false
+	}
+	return actionCacheValue{ID: id, Name: string(nameBytes), Type: actionType}, true
 }
 
 // GetOrCreate retrieves an existing action ID or creates a new one.
@@ -170,7 +236,7 @@ func (c *ActionCache) GetOrCreate(ctx context.Context, name string, actionType i
 	}
 
 	hash := hashAction(storedName)
-	key := actionKey(hash, actionType)
+	key := actionIdentityKey(storedName, actionType)
 
 	entry := &ActionEntry{
 		Name:      storedName,
@@ -181,11 +247,9 @@ func (c *ActionCache) GetOrCreate(ctx context.Context, name string, actionType i
 	}
 
 	// Try to get existing ID
-	idStr, err := c.redis.Get(ctx, key).Result()
+	cached, err := c.redis.Get(ctx, key).Result()
 	if err == nil {
-		// Found in cache
-		id, parseErr := strconv.ParseInt(idStr, 10, 64)
-		if parseErr == nil {
+		if id, valid := decodeActionCacheValue(cached, storedName, actionType); valid {
 			entry.ID = id
 			return entry, nil
 		}
@@ -203,7 +267,8 @@ func (c *ActionCache) GetOrCreate(ctx context.Context, name string, actionType i
 	entry.IsNew = true
 
 	// Store in cache
-	if err := c.redis.Set(ctx, key, strconv.FormatInt(newID, 10), c.ttl).Err(); err != nil {
+	value := encodeActionCacheValue(actionCacheValue{ID: newID, Name: storedName, Type: actionType})
+	if err := c.redis.Set(ctx, key, value, c.ttl).Err(); err != nil {
 		return nil, fmt.Errorf("redis set failed: %w", err)
 	}
 
@@ -271,7 +336,9 @@ type normalizedAction struct {
 	Type         int
 }
 
-// GetOrCreateBatchPipelined 使用 Redis Pipeline 批量处理 actions
+// ResolveBatchPipelined uses Redis only as a read-through cache and allocates
+// IDs for misses without publishing those misses. Call PublishBatch only after
+// the corresponding storage rows have reached a successful terminal state.
 //
 // 性能优化：将 N 个 action 的处理从 N*3 次 Redis 调用优化到最多 3 次：
 // 1. Pipeline GET - 批量获取已存在的 ID
@@ -285,7 +352,7 @@ type normalizedAction struct {
 // 返回：
 // - map[string]*ActionEntry: key 格式为 "originalName:type" (使用原始名称作为 key)
 // - []*ActionEntry: 需要插入 log_action 表的新条目
-func (c *ActionCache) GetOrCreateBatchPipelined(ctx context.Context, actions []ActionRequest) (map[string]*ActionEntry, []*ActionEntry, error) {
+func (c *ActionCache) ResolveBatchPipelined(ctx context.Context, actions []ActionRequest) (map[string]*ActionEntry, []*ActionEntry, error) {
 	if len(actions) == 0 {
 		return make(map[string]*ActionEntry), nil, nil
 	}
@@ -333,15 +400,14 @@ func (c *ActionCache) GetOrCreateBatchPipelined(ctx context.Context, actions []A
 	getCommands := make(map[string]*redis.StringCmd)
 
 	for storedKey, a := range uniqueActions {
-		hash := hashAction(a.StoredName)
-		redisKey := actionKey(hash, a.Type)
+		redisKey := actionIdentityKey(a.StoredName, a.Type)
 		getCommands[storedKey] = pipe.Get(ctx, redisKey)
 	}
 
 	_, err := pipe.Exec(ctx) // 第 1 次网络往返
 	// 忽略 redis.Nil 错误，稍后单独处理
 	if err != nil && err != redis.Nil {
-		// Pipeline 可能返回部分错误，需要逐个检查
+		return nil, nil, fmt.Errorf("redis action pipeline get failed: %w", err)
 	}
 
 	// 3. 分类：已存在 vs 需要创建
@@ -350,18 +416,17 @@ func (c *ActionCache) GetOrCreateBatchPipelined(ctx context.Context, actions []A
 
 	for storedKey, cmd := range getCommands {
 		a := uniqueActions[storedKey]
-		idStr, err := cmd.Result()
+		cached, err := cmd.Result()
 
 		if err == redis.Nil {
 			// 不存在，需要创建
 			needCreate = append(needCreate, storedKey)
 		} else if err != nil {
-			// 其他错误，跳过这个 action
-			continue
+			return nil, nil, fmt.Errorf("redis action get failed: %w", err)
 		} else {
-			// 已存在，解析 ID
-			id, parseErr := strconv.ParseInt(idStr, 10, 64)
-			if parseErr != nil {
+			id, valid := decodeActionCacheValue(cached, a.StoredName, a.Type)
+			if !valid {
+				needCreate = append(needCreate, storedKey)
 				continue
 			}
 			storedResult[storedKey] = &ActionEntry{
@@ -374,6 +439,38 @@ func (c *ActionCache) GetOrCreateBatchPipelined(ctx context.Context, actions []A
 			}
 		}
 	}
+	sort.Strings(needCreate)
+
+	if c.factSource != nil && len(needCreate) > 0 {
+		factKeys := make([]ActionFactKey, 0, len(needCreate))
+		for _, storedKey := range needCreate {
+			action := uniqueActions[storedKey]
+			factKeys = append(factKeys, ActionFactKey{Name: action.StoredName, Type: action.Type})
+		}
+		facts, err := c.factSource.FindActions(ctx, factKeys)
+		if err != nil {
+			return nil, nil, fmt.Errorf("action fact lookup failed: %w", err)
+		}
+		unresolved := make([]string, 0, len(needCreate))
+		for _, storedKey := range needCreate {
+			action := uniqueActions[storedKey]
+			key := ActionFactKey{Name: action.StoredName, Type: action.Type}
+			entry, ok := facts[key]
+			if !ok {
+				unresolved = append(unresolved, storedKey)
+				continue
+			}
+			if entry == nil || entry.ID <= 0 || entry.Name != key.Name || entry.Type != key.Type {
+				return nil, nil, fmt.Errorf("invalid durable action fact for name/type")
+			}
+			resolved := *entry
+			resolved.Hash = hashAction(resolved.Name)
+			resolved.IsNew = false
+			resolved.NeedsPublish = true
+			storedResult[storedKey] = &resolved
+		}
+		needCreate = unresolved
+	}
 
 	// 4. 批量分配 ID - 使用 Snowflake
 	var newEntries []*ActionEntry
@@ -384,31 +481,22 @@ func (c *ActionCache) GetOrCreateBatchPipelined(ctx context.Context, actions []A
 			return nil, nil, fmt.Errorf("批量生成 action ID 失败: %w", err)
 		}
 
-		// 5. Pipeline SET - 一次网络往返保存所有新映射
-		pipe = c.redis.Pipeline()
 		for i, storedKey := range needCreate {
 			a := uniqueActions[storedKey]
 			id := newIDs[i] // 使用预生成的 ID
 			hash := hashAction(a.StoredName)
 
 			entry := &ActionEntry{
-				ID:        id,
-				Name:      a.StoredName,
-				Hash:      hash,
-				Type:      a.Type,
-				URLPrefix: a.URLPrefix,
-				IsNew:     true,
+				ID:           id,
+				Name:         a.StoredName,
+				Hash:         hash,
+				Type:         a.Type,
+				URLPrefix:    a.URLPrefix,
+				IsNew:        true,
+				NeedsPublish: true,
 			}
 			storedResult[storedKey] = entry
 			newEntries = append(newEntries, entry)
-
-			redisKey := actionKey(hash, a.Type)
-			pipe.Set(ctx, redisKey, strconv.FormatInt(id, 10), c.ttl)
-		}
-
-		_, err = pipe.Exec(ctx) // 第 3 次网络往返
-		if err != nil {
-			return nil, nil, fmt.Errorf("redis pipeline set failed: %w", err)
 		}
 	}
 
@@ -421,5 +509,40 @@ func (c *ActionCache) GetOrCreateBatchPipelined(ctx context.Context, actions []A
 		}
 	}
 
+	return result, newEntries, nil
+}
+
+// PublishBatch makes newly stored actions visible in Redis after storage
+// success. Replaying the same absolute ID mappings is idempotent.
+func (c *ActionCache) PublishBatch(ctx context.Context, entries []*ActionEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+
+	pipe := c.redis.Pipeline()
+	for _, entry := range entries {
+		if entry == nil || (!entry.IsNew && !entry.NeedsPublish) {
+			continue
+		}
+		key := actionIdentityKey(entry.Name, entry.Type)
+		value := encodeActionCacheValue(actionCacheValue{ID: entry.ID, Name: entry.Name, Type: entry.Type})
+		pipe.Set(ctx, key, value, c.ttl)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("redis pipeline set failed: %w", err)
+	}
+	return nil
+}
+
+// GetOrCreateBatchPipelined preserves the legacy eager-publish behavior for
+// callers that have not yet adopted staged publication.
+func (c *ActionCache) GetOrCreateBatchPipelined(ctx context.Context, actions []ActionRequest) (map[string]*ActionEntry, []*ActionEntry, error) {
+	result, newEntries, err := c.ResolveBatchPipelined(ctx, actions)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := c.PublishBatch(ctx, newEntries); err != nil {
+		return nil, nil, err
+	}
 	return result, newEntries, nil
 }

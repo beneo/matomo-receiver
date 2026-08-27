@@ -84,27 +84,29 @@ func parseEvent(values url.Values, now time.Time, remoteIP, userAgent, acceptLan
 
 	// Convert to model.Event
 	evt := model.Event{
-		SiteID:       parsed.SiteID,
-		VisitorID:    parsed.VisitorID,
-		UserID:       parsed.UserID,
-		EventType:    parsed.EventType,
-		ActionName:   parsed.ActionName,
-		URL:          parsed.URL,
-		Referer:      parsed.Referer,
-		UserAgent:    parsed.UserAgent,
-		AcceptLang:   parsed.AcceptLang,
-		ClientIP:     parsed.ClientIP,
-		EventTime:    parsed.EventTime,
-		ScreenRes:    parsed.ScreenRes,
-		UTMSource:    parsed.UTMSource,
-		UTMMedium:    parsed.UTMMedium,
-		UTMCampaign:  parsed.UTMCampaign,
-		UTMContent:   parsed.UTMContent,
-		UTMTerm:      parsed.UTMTerm,
-		CustomVars:   parsed.CustomVars,
-		GoalID:       parsed.GoalID,
-		Revenue:      parsed.Revenue,
-		NewVisit:     parsed.ForceNewVisit,
+		SiteID:      parsed.SiteID,
+		VisitorID:   parsed.VisitorID,
+		UserID:      parsed.UserID,
+		EventType:   parsed.EventType,
+		ActionName:  parsed.ActionName,
+		URL:         parsed.URL,
+		Referer:     parsed.Referer,
+		UserAgent:   parsed.UserAgent,
+		AcceptLang:  parsed.AcceptLang,
+		ClientIP:    parsed.ClientIP,
+		EventTime:   parsed.EventTime,
+		ScreenRes:   parsed.ScreenRes,
+		UTMSource:   parsed.UTMSource,
+		UTMMedium:   parsed.UTMMedium,
+		UTMCampaign: parsed.UTMCampaign,
+		UTMContent:  parsed.UTMContent,
+		UTMTerm:     parsed.UTMTerm,
+		CustomVars:  parsed.CustomVars,
+		GoalID:      parsed.GoalID,
+		Revenue:     parsed.Revenue,
+		NewVisit:    parsed.ForceNewVisit,
+
+		VisitorLocaltime: parsed.VisitorLocaltime,
 	}
 	evt.EnsureTimestamps(now)
 	return evt, nil
@@ -262,16 +264,17 @@ func TestMatomoCompat_IsEmptyRequest(t *testing.T) {
 
 // testGetCurrentTimestampShouldReturnTheCurrentTimestampIfRelativeOffsetIsUsed
 // PHP: $request = $this->buildRequest(array('cdo' => '10'));
-// 注意：我们暂不支持 cdo，但记录此测试场景
+//
+// 与 PHP Matomo 的有意偏离：我们不采信 cdt。客户端发来的是不带时区的本地时间字符串，
+// 服务端按自己的时区解析，UTC+1 用户的 17:00 会被记成北京时间 17:00。
+// 未做鉴权的 cdt 还允许任意客户端伪造事件时间。事件时间一律用服务端时间。
 func TestMatomoCompat_CustomTimestamp_CDT(t *testing.T) {
-	now := time.Now()
+	now := time.Date(2024, 6, 1, 10, 20, 30, 0, time.Local)
 
-	// cdt 设置自定义时间戳
-	customTime := "2024-05-15 14:30:00"
 	values := url.Values{
 		"idsite": {"1"},
 		"rec":    {"1"},
-		"cdt":    {customTime},
+		"cdt":    {"2024-05-15 14:30:00"},
 	}
 
 	evt, err := parseEvent(values, now, "", "", "")
@@ -279,9 +282,8 @@ func TestMatomoCompat_CustomTimestamp_CDT(t *testing.T) {
 		t.Fatalf("parse error: %v", err)
 	}
 
-	expected := time.Date(2024, 5, 15, 14, 30, 0, 0, time.Local)
-	if !evt.EventTime.Equal(expected) {
-		t.Errorf("expected EventTime=%v, got %v", expected, evt.EventTime)
+	if !evt.EventTime.Equal(now) {
+		t.Errorf("cdt 应被忽略，EventTime 期望服务端时间 %v，got %v", now, evt.EventTime)
 	}
 }
 
@@ -306,7 +308,7 @@ func TestMatomoCompat_ForcedUserId(t *testing.T) {
 }
 
 // testGetForcedUserIdShouldReturnFalseIfCustomUserIdIsEmpty
-// PHP: $request = $this->buildRequest(array('uid' => '')); $this->assertFalse($request->getForcedUserId());
+// PHP: $request = $this->buildRequest(array('uid' => ”)); $this->assertFalse($request->getForcedUserId());
 func TestMatomoCompat_ForcedUserIdEmpty(t *testing.T) {
 	now := time.Now()
 	values := url.Values{
@@ -368,6 +370,9 @@ func TestMatomoCompat_CustomLanguage(t *testing.T) {
 
 // testGetLocalTime
 // PHP: $request = $this->buildRequest(array('h' => '12', 'm' => '34', 's' => '3'));
+//
+// h/m/s 是访客本地时钟（PHP 的 getLocalTime() → visitor_localtime 列），
+// 不是事件时间。事件时间用服务端时间，两者互不影响。
 func TestMatomoCompat_LocalTime(t *testing.T) {
 	now := time.Date(2024, 6, 1, 0, 0, 0, 0, time.Local)
 
@@ -384,9 +389,11 @@ func TestMatomoCompat_LocalTime(t *testing.T) {
 		t.Fatalf("parse error: %v", err)
 	}
 
-	expected := time.Date(2024, 6, 1, 12, 34, 3, 0, time.Local)
-	if !evt.EventTime.Equal(expected) {
-		t.Errorf("expected EventTime=%v, got %v", expected, evt.EventTime)
+	if evt.VisitorLocaltime != "12:34:03" {
+		t.Errorf("VisitorLocaltime = %q, want \"12:34:03\"", evt.VisitorLocaltime)
+	}
+	if !evt.EventTime.Equal(now) {
+		t.Errorf("h/m/s 不应影响 EventTime：期望 %v，got %v", now, evt.EventTime)
 	}
 }
 
@@ -518,7 +525,7 @@ func TestMatomoCompat_BulkRequest_IsBulk(t *testing.T) {
 }
 
 // testInitRequestsAndTokenAuthShouldResolveUrls
-// PHP: $params = array('piwik.php?idsite=1', '', 'piwik.php?idsite=3&rec=0', array('idsite' => '2'));
+// PHP: $params = array('piwik.php?idsite=1', ”, 'piwik.php?idsite=3&rec=0', array('idsite' => '2'));
 func TestMatomoCompat_BulkRequest_ResolveUrls(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -809,13 +816,13 @@ func TestMatomoCompat_RealProductionRequest_WithPerformanceTiming(t *testing.T) 
 		"cookie":      {"1"},
 		"res":         {"1920x1080"},
 		// 性能计时参数
-		"pf_net":  {"0"},   // Network time
-		"pf_srv":  {"46"},  // Server response time
-		"pf_tfr":  {"0"},   // Transfer time
-		"pf_dm1":  {"688"}, // DOM processing time
-		"pf_dm2":  {"294"}, // DOM complete time
-		"pf_onl":  {"4"},   // onLoad time
-		"pv_id":   {"Lmz0Dk"},
+		"pf_net": {"0"},   // Network time
+		"pf_srv": {"46"},  // Server response time
+		"pf_tfr": {"0"},   // Transfer time
+		"pf_dm1": {"688"}, // DOM processing time
+		"pf_dm2": {"294"}, // DOM complete time
+		"pf_onl": {"4"},   // onLoad time
+		"pv_id":  {"Lmz0Dk"},
 	}
 
 	parser := newTestParser()
@@ -933,7 +940,7 @@ func isBulkRequest(c *app.RequestContext) bool {
 }
 
 func containsRequests(body []byte) bool {
-	var m map[string]interface{}
+	var m map[string]any
 	if err := json.Unmarshal(body, &m); err != nil {
 		return false
 	}
