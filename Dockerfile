@@ -1,66 +1,53 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.7
 
-# Stage 1: Builder (固定 linux/amd64 架构)
-FROM --platform=linux/amd64 golang:1.25 AS builder
+FROM --platform=linux/amd64 golang:1.25.4-alpine3.22@sha256:d3f0cf7723f3429e3f9ed846243970b20a2de7bae6a5b66fc5914e228d831bbb AS builder
 
-# 版本号通过 --build-arg 传入
-ARG VERSION=dev
+ARG VERSION
 
-WORKDIR /app
+WORKDIR /src
 
-# Download dependencies
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Copy source code
-COPY . .
+COPY cmd ./cmd
+COPY internal ./internal
+COPY assets ./assets
 
-# Build the binary
-# -ldflags: -s -w strips debug, -X injects version
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w -X main.Version=${VERSION}" -o matomo-receiver ./cmd/server
+RUN test -n "${VERSION}" && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" \
+    -o /out/matomo-receiver ./cmd/server
 
-# Stage 2: Runtime (固定 linux/amd64 架构)
-FROM --platform=linux/amd64 alpine:latest
+FROM --platform=linux/amd64 alpine:3.22.1@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8c44de311d1
+
+ARG VERSION
+
+RUN apk add --no-cache ca-certificates tzdata && \
+    addgroup -S receiver && \
+    adduser -S -G receiver receiver
 
 WORKDIR /app
 
-# Install dependencies (CA certs for HTTPS, tzdata for timezones)
-RUN apk add --no-cache ca-certificates tzdata
+COPY --from=builder --chown=receiver:receiver /out/matomo-receiver ./matomo-receiver
+COPY --from=builder --chown=receiver:receiver /src/assets/matomo.js ./matomo.js
+COPY --from=builder --chown=receiver:receiver /src/assets/GeoIP2-City.mmdb ./GeoIP2-City.mmdb
 
-# Copy binary from builder
-COPY --from=builder /app/matomo-receiver .
-
-# Copy assets
-COPY --from=builder /app/assets/matomo.js ./matomo.js
-COPY --from=builder /app/assets/GeoIP2-City.mmdb ./GeoIP2-City.mmdb
-
-# Environment variables with safe defaults (Secrets should be passed at runtime)
 ENV TZ=Asia/Shanghai \
     BIND_ADDR=:8080 \
     LOG_LEVEL=info \
-    MATOMO_JS_PATH=./matomo.js \
+    MATOMO_JS_PATH=/app/matomo.js \
+    GEOIP_DB_PATH=/app/GeoIP2-City.mmdb \
     METRICS_PATH=/metrics \
-    # Feature Flags
-    ENABLE_VISIT_MANAGER=true \
-    ENABLE_ACTION_MANAGER=true \
-    ENABLE_GOALS=false \
-    ENABLE_EXCLUSIONS=true \
-    ENABLE_AUTH=true \
-    # Data Enrichment
-    ENABLE_DEVICE_DETECTOR=true \
-    ENABLE_GEOIP=true \
-    GEOIP_DB_PATH=./GeoIP2-City.mmdb \
-    ENABLE_REFERRER_PARSER=true \
-    # Security Defaults
-    REQUIRE_AUTH_FOR_IP=true \
-    REQUIRE_AUTH_FOR_TIME=true
+    STARROCKS_WRITE_MODE=stream_load
 
-# Expose HTTP port
+LABEL org.opencontainers.image.revision="${VERSION}"
+
+USER receiver
+
 EXPOSE 8080
+STOPSIGNAL SIGTERM
 
-# Healthcheck
-HEALTHCHECK --interval=30s --timeout=3s \
-  CMD wget -q --spider http://localhost:8080/health || exit 1
+HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=4 \
+  CMD wget -q --spider http://127.0.0.1:8080/ready || exit 1
 
-# Run the application
-CMD ["./matomo-receiver"]
+ENTRYPOINT ["/app/matomo-receiver"]

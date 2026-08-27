@@ -1,0 +1,84 @@
+groups:
+  - name: matomo-receiver-write-health
+    rules:
+      - alert: MatomoReceiverUnexpectedFilteredRows
+        expr: increase(matomo_receiver_stream_load_unexpected_filtered_rows_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: Matomo Receiver fixed payload was unexpectedly filtered
+          description: Inspect batch_id, write_type, label, ErrorURL, and rejected_event_ids in the matching error log.
+
+      - alert: MatomoReceiverAcceptedHitsWithoutFlush
+        expr: increase(matomo_receiver_intake_hits_total{result="accepted"}[10m]) > 0 and on() (time() - matomo_receiver_last_successful_flush_timestamp > 600)
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: Matomo Receiver accepted hits but completed no Batch for ten minutes
+
+      - alert: MatomoReceiverRecoveryRecordStuck
+        expr: matomo_receiver_recovery_record_present == 1 and matomo_receiver_recovery_record_age_seconds > 300
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: Matomo Receiver current translated Batch has been recovering for over five minutes
+
+      - alert: MatomoReceiverRecoverySafetyLimitExceeded
+        expr: increase(matomo_receiver_recovery_safety_limit_exceeded_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: Matomo Receiver blocked a recovery record above its safety limit
+          description: The single Worker remains blocked; inspect the raw or stored limit label and current Batch size.
+
+      - alert: MatomoReceiverQueueBacklog
+        expr: matomo_receiver_queue_capacity > 0 and matomo_receiver_queue_depth / matomo_receiver_queue_capacity > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Matomo Receiver queue has stayed above 80 percent capacity
+
+      - alert: MatomoReceiverOldestHitDelayed
+        expr: matomo_receiver_queue_oldest_hit_age_seconds > 30
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Matomo Receiver oldest untranslated hit has waited over 30 seconds
+
+      - alert: MatomoReceiverContinuousStreamLoadRetries
+        expr: sum by (write_type) (increase(matomo_receiver_stream_load_attempts_total{retry="true"}[5m])) > 10
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: Matomo Receiver is continuously retrying a Stream Load write type
+
+      - alert: MatomoReceiverFinalHitLoss
+        expr: increase(matomo_receiver_shutdown_hits_total{classification=~".*final_loss"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: Matomo Receiver reported confirmed process-level hit loss
+
+      - alert: MatomoReceiverLeaseLost
+        expr: increase(matomo_receiver_single_writer_lease_events_total{event="lost"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: Matomo Receiver lost its single-writer lease
+
+      - alert: MatomoReceiverNotReady
+        expr: matomo_receiver_ready == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Matomo Receiver has remained not ready for two minutes

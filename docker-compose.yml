@@ -1,42 +1,37 @@
-# ============================================================================
-# Matomo Receiver Docker Compose
-#
-# 部署步骤:
-#   1. cp env.example .env
-#   2. vim .env  (填写 STARROCKS_DSN, REDIS_ADDR)
-#   3. docker-compose up -d
-#
-# 就这三步，不需要 export！
-# ============================================================================
-
 services:
   matomo-receiver:
-    build: .
-    image: matomo-receiver:latest
+    build:
+      context: .
+      args:
+        VERSION: ${MATOMO_RECEIVER_VERSION:-dev}
+    image: ${MATOMO_RECEIVER_IMAGE:-matomo-receiver:dev}
     container_name: matomo-receiver
-
-    # 自启动：Docker 重启后自动启动容器
+    init: true
     restart: unless-stopped
+    stop_grace_period: 40s
 
     ports:
       - "8080:8080"
 
-    # 自动读取 .env 文件，不需要 export
     env_file:
       - .env
 
-    # GeoIP 数据卷（可选，方便更新数据库）
     volumes:
       - ./data:/data:ro
 
-    # 日志配置：保留 7 天（每天最多 100MB，保留 7 个文件）
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/ready"]
+      interval: 15s
+      timeout: 3s
+      retries: 4
+      start_period: 30s
+
     logging:
       driver: json-file
       options:
-        max-size: "100m"
-        max-file: "7"
+        max-size: "20m"
+        max-file: "10"
 
-    # 资源限制
     deploy:
       resources:
         limits:

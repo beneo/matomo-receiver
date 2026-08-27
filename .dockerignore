@@ -1,0 +1,17 @@
+.git
+.github
+.idea
+.claude
+.tmp
+.env
+.env.*
+bin
+data
+deploy
+docs
+logs
+scripts
+test
+*.log
+coverage*
+**/*_test.go

@@ -1,5 +1,8 @@
 APP ?= matomo-receiver
 BIN := bin/$(APP)
+GO ?= go
+GO_TOOLCHAIN ?= go1.25.4
+GIT_SHA := $(shell git rev-parse --verify HEAD)
 
 # Load .env file if exists
 ifneq (,$(wildcard ./.env))
@@ -11,7 +14,9 @@ endif
 
 # Build binary
 build:
-	go build -ldflags="-s -w" -o $(BIN) ./cmd/server
+	GOTOOLCHAIN=$(GO_TOOLCHAIN) $(GO) build -trimpath \
+		-ldflags="-s -w -X main.Version=$(GIT_SHA)" \
+		-o $(BIN) ./cmd/server
 
 # Run with .env (production-like)
 run: build
@@ -23,16 +28,16 @@ dev:
 	LOG_LEVEL=debug \
 	ENABLE_GEOIP=true \
 	GEOIP_DB_PATH=./data/GeoLite2-City.mmdb \
-	go run ./cmd/server
+	GOTOOLCHAIN=$(GO_TOOLCHAIN) $(GO) run ./cmd/server
 
 # Run tests
 test:
-	go test ./... -count=1
+	GOTOOLCHAIN=$(GO_TOOLCHAIN) $(GO) test ./... -count=1
 
 # Run tests with coverage
 cover:
-	go test ./... -coverprofile=coverage.out
-	go tool cover -html=coverage.out -o coverage.html
+	GOTOOLCHAIN=$(GO_TOOLCHAIN) $(GO) test ./... -coverprofile=coverage.out
+	GOTOOLCHAIN=$(GO_TOOLCHAIN) $(GO) tool cover -html=coverage.out -o coverage.html
 
 # Clean build artifacts
 clean:
@@ -40,7 +45,11 @@ clean:
 
 # Build Docker image
 docker:
-	docker build -t $(APP):latest .
+	@test -z "$$(git status --porcelain)" || \
+		( echo "refusing to build a SHA-labelled image from a dirty worktree" >&2; exit 1 )
+	docker build --platform linux/amd64 \
+		--build-arg VERSION=$(GIT_SHA) \
+		-t $(APP):git-$(GIT_SHA) .
 
 # Download GeoIP database
 geoip:
@@ -58,6 +67,6 @@ help:
 	@echo "  make build    - Build binary"
 	@echo "  make test     - Run tests"
 	@echo "  make cover    - Run tests with coverage report"
-	@echo "  make docker   - Build Docker image"
+	@echo "  make docker   - Build a local immutable-SHA Docker image (clean tree only)"
 	@echo "  make geoip    - Download GeoIP database"
 	@echo "  make clean    - Clean build artifacts"
