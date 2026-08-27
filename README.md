@@ -1,157 +1,98 @@
-# Matomo StarRocks Receiver
+# matomo-receiver
 
-[English](#english) | [中文](#chinese)
+`matomo-receiver` 只解决两件事：
 
-<a name="english"></a>
-## 🚀 Introduction
+1. 把已确认支持范围内的 Matomo 5.5.2 PHP 采集语义翻译成 Go；
+2. 把多个 hit 形成的结果按六种写入类型批量写入 StarRocks。
 
-**Matomo Receiver** is a high-performance, drop-in replacement for the standard PHP Matomo Tracker (`matomo.php`) written in **Go**. It is designed to handle massive traffic loads by writing analytics data directly into **StarRocks** (a high-performance analytical database), bypassing the traditional MySQL bottleneck.
+它不是 Matomo PHP 的完整替代品，也不承诺插件、后台管理或未知 Tracking API 参数兼容。支持范围、术语和有意偏离以 [CONTEXT.md](./CONTEXT.md) 为准；架构决定以 [docs/adr](./docs/adr) 为准。
 
-It maintains **100% API compatibility** with the standard Matomo JavaScript Tracker, ensuring seamless integration with existing frontend implementations.
+## 接收与落库合同
 
-## ✨ Key Features
+HTTP 成功只表示一次请求中的全部有效 hit 已原子送达进程内队列，不表示数据库已经 commit 或 flush。处理是异步的：进程退出时，尚未翻译的队列 hit 允许丢失；服务会尽量排空，并用指标、报警和结构化日志准确暴露损失。
 
-- **High Performance**: Built with Go (Hertz framework) and StarRocks, capable of handling tens of thousands of requests per second per node.
-- **StarRocks Native**: Writes normalized data directly to StarRocks (`log_visit`, `log_action`, `log_link_visit_action`, `log_conversion`).
-- **State Management**: Uses **Redis** for efficient visitor session tracking, action deduplication, and caching.
-- **Modular Architecture**: Feature flags to enable/disable specific tracking modules (Visits, Actions, Goals, Exclusions).
-- **Security**: Built-in IP/Time validation, strict type checking, and token authentication support.
-- **Observability**: Native integration with **Prometheus** (metrics) and **OpenTelemetry** (tracing).
-
-## 📊 Compatibility & Differences
-
-### 1. Database Schema Differences
-We have optimized the schema for StarRocks OLAP scenarios compared to the original PHP MySQL schema:
-
-| Feature | PHP Matomo (MySQL) | Go Receiver (StarRocks) | Reason |
-|---------|-------------------|-------------------------|--------|
-| **Visitor ID** | `BINARY(8)` | `VARCHAR(16)` | Better readability and querying in StarRocks. |
-| **Config ID** | `BINARY(8)` | `VARCHAR(16)` | Fingerprint hash, string is easier to debug. |
-| **IP Address** | `VARBINARY(16)` | `VARCHAR(64)` | Human-readable storage, supports IPv4/IPv6. |
-| **Locations** | `CHAR(3)` | `VARCHAR/CHAR` | Standard ISO codes. |
-
-### 2. Missing Fields (Intentional)
-The following fields from the PHP version are **NOT** currently collected or stored to maintain high throughput and reduce storage bloat:
-
-- **Legacy/Plugin Fields**: `config_browser_engine`, `visitor_localtime`, `config_client_type`, `config_cookie`, `config_flash`, `config_java`.
-- **Calculated Metrics**: `visit_total_interactions`, `time_network`, `time_server`, `time_transfer` (detailed performance timings are simplified).
-- **Latency Fields**: `visitor_seconds_since_*` (calculated at query time if needed).
-
-These fields are typically rarely used in modern analytics or can be derived during analysis.
-
-## 🛠 Configuration
-
-The service is configured purely via Environment Variables.
-
-### Core Settings
-| Env Variable | Default | Description |
-|--------------|---------|-------------|
-| `BIND_ADDR` | `:8080` | HTTP listen address |
-| `LOG_LEVEL` | `info` | Log level (debug, info, warn, error) |
-| `REDIS_ADDR` | `localhost:6379` | Redis connection address |
-| `STARROCKS_DSN` | - | **Required**. MySQL DSN (e.g., `root:@tcp(fe:9030)/matomo`) |
-
-### Feature Flags
-| Env Variable | Default | Description |
-|--------------|---------|-------------|
-| `ENABLE_VISIT_MANAGER` | `false` | Enable session/visit tracking |
-| `ENABLE_ACTION_MANAGER` | `false` | Enable action deduplication & storage |
-| `ENABLE_GOALS` | `false` | Enable goal/conversion tracking |
-| `ENABLE_EXCLUSIONS` | `false` | Enable IP/UA exclusion rules |
-| `ENABLE_AUTH` | `false` | Enable `token_auth` validation |
-
-### Observability
-| Env Variable | Default | Description |
-|--------------|---------|-------------|
-| `METRICS_PATH` | `/metrics` | Prometheus metrics endpoint |
-| `OTEL_EXPORTER` | `` | OTLP endpoint for tracing (e.g., `localhost:4317`) |
-
-## 🐳 Docker Usage
-
-```bash
-docker run -d \
-  -p 8080:8080 \
-  -e STARROCKS_DSN="user:pass@tcp(starrocks-fe:9030)/matomo" \
-  -e REDIS_ADDR="redis:6379" \
-  -e ENABLE_VISIT_MANAGER=true \
-  -e ENABLE_ACTION_MANAGER=true \
-  my-matomo-receiver
+```text
+Single / Bulk HTTP
+        │
+        ├─ 解析、鉴权、站点/排除/订单等入队前验证
+        │
+        └─ 请求级原子入队 ── HTTP 成功
+                    │
+                    ▼
+             单个翻译 Worker
+                    │
+          整体校验并冻结一个 Batch
+                    │
+          Redis 保存当前 Batch 恢复记录
+                    │
+       ┌────────────┼────────────┐
+       ▼            ▼            ▼
+    action/visit/link/conversion/conversion_unique/conversion_item
+       └──── 六类非空 payload 各一次普通同步 Stream Load ────┘
+                    │
+          六类全部终态后原子发布 Redis 状态
 ```
 
----
+关键边界：
 
-<a name="chinese"></a>
-## 🚀 简介 (Introduction)
+- 正式写入只允许普通同步 Stream Load，不支持运行时 SQL INSERT 回退、2PC 或 Merge Commit。
+- 同一 Batch 最多并行写六种类型，但只有一个 Worker 顺序翻译 Batch。
+- 固定 payload 使用稳定 label；系统错误在进程存活期间无限重试。
+- 坏 hit 在 payload 冻结前整体隔离；StarRocks 出现任何过滤行都会阻塞并报警。
+- Redis 单写者租约保证同一环境只有一个活动 Receiver。
+- 六表之间是重试补齐的最终一致，不承诺跨表原子事务。
 
-**Matomo Receiver** 是一个高性能的 **Go** 语言实现的 Matomo 追踪器 (`matomo.php`) 替代方案。它专为高并发流量设计，直接将分析数据写入 **StarRocks**（高性能 OLAP 数据库），绕过了传统 MySQL 的写入瓶颈。
+## 端点
 
-它保持了与标准 Matomo JavaScript Tracker 的 **100% API 兼容性**，确保前端无需修改代码即可无缝迁移。
+| 路径 | 含义 |
+|---|---|
+| `/matomo.php` | Single/Bulk Tracking 入口 |
+| `/matomo.js` | 镜像内的 Matomo JS |
+| `/health`、`/healthz` | 仅证明进程存活 |
+| `/ready` | Redis、StarRocks、Schema、租约和恢复状态均满足接流量条件 |
+| `/metrics` | Prometheus 指标 |
 
-## ✨ 核心特性
+负载均衡、容器和发布验收必须使用 `/ready`，不能使用存活探针代替。
 
-- **高性能**: 基于 Go (Hertz) 和 StarRocks 构建，单节点可处理数万 QPS。
-- **StarRocks 原生**: 数据直接写入 StarRocks 标准表 (`log_visit`, `log_action` 等)，支持实时分析。
-- **状态管理**: 使用 **Redis** 进行高效的访客会话追踪、动作去重和缓存。
-- **模块化架构**: 通过特性开关 (Feature Flags) 灵活启用/禁用追踪模块（访客、动作、目标、排除规则）。
-- **安全性**: 内置 IP/时间校验，严格的类型检查和 Token 认证支持。
-- **可观测性**: 原生集成 **Prometheus** (指标) 和 **OpenTelemetry** (链路追踪)。
+## 本地运行
 
-## 📊 兼容性与差异说明
-
-### 1. 数据库 Schema 差异
-针对 StarRocks OLAP 场景，我们对原始 PHP MySQL Schema 进行了优化：
-
-| 功能 | PHP Matomo (MySQL) | Go Receiver (StarRocks) | 原因 |
-|------|-------------------|-------------------------|------|
-| **访客 ID** | `BINARY(8)` | `VARCHAR(16)` | StarRocks 中字符串查询和阅读体验更佳，牺牲少量存储换取易用性。 |
-| **Config ID** | `BINARY(8)` | `VARCHAR(16)` | 浏览器指纹 Hash，字符串格式便于调试。 |
-| **IP 地址** | `VARBINARY(16)` | `VARCHAR(64)` | 可读格式存储，支持 IPv4/IPv6。 |
-| **地理位置** | `CHAR(3)` | `VARCHAR/CHAR` | 使用标准 ISO 代码。 |
-
-### 2. 缺失字段 (有意为之)
-为了保证极高的写入吞吐量并减少存储膨胀，以下 PHP 版本中的字段目前 **不会** 被采集或存储：
-
-- **遗留/插件字段**: `config_browser_engine` (浏览器引擎), `visitor_localtime` (本地时间), `config_client_type`, `config_cookie`, `config_flash` 等过时插件检测。
-- **衍生指标**: `visit_total_interactions` (交互总数), `time_network`, `time_server` (详细的页面性能计时被简化)。
-- **时间间隔**: `visitor_seconds_since_*` (通常可在查询时计算，无需物理存储)。
-
-这些字段在现代分析场景中使用率极低，去除它们有助于大幅提升系统性能。
-
-## 🛠 配置说明
-
-服务完全通过环境变量进行配置。
-
-### 核心设置
-| 环境变量 | 默认值 | 说明 |
-|----------|--------|------|
-| `BIND_ADDR` | `:8080` | HTTP 监听地址 |
-| `LOG_LEVEL` | `info` | 日志级别 (debug, info, warn, error) |
-| `REDIS_ADDR` | `localhost:6379` | Redis 连接地址 |
-| `STARROCKS_DSN` | - | **必填**。MySQL 协议连接串 (如 `root:@tcp(fe:9030)/matomo`) |
-
-### 功能开关
-| 环境变量 | 默认值 | 说明 |
-|----------|--------|------|
-| `ENABLE_VISIT_MANAGER` | `false` | 启用访客会话/Visit 追踪 |
-| `ENABLE_ACTION_MANAGER` | `false` | 启用动作 (URL/标题) 去重与存储 |
-| `ENABLE_GOALS` | `false` | 启用目标转化追踪 |
-| `ENABLE_EXCLUSIONS` | `false` | 启用 IP/UA 排除规则 |
-| `ENABLE_AUTH` | `false` | 启用 `token_auth` 权限验证 |
-
-### 可观测性
-| 环境变量 | 默认值 | 说明 |
-|----------|--------|------|
-| `METRICS_PATH` | `/metrics` | Prometheus 指标暴露路径 |
-| `OTEL_EXPORTER` | `` | OTLP 链路追踪端点 (如 `localhost:4317`) |
-
-## 🐳 Docker 使用
+需要 Go 1.25.4、Redis 和可写的 StarRocks 3.4.x 环境。
 
 ```bash
-docker run -d \
-  -p 8080:8080 \
-  -e STARROCKS_DSN="user:pass@tcp(starrocks-fe:9030)/matomo" \
-  -e REDIS_ADDR="redis:6379" \
-  -e ENABLE_VISIT_MANAGER=true \
-  -e ENABLE_ACTION_MANAGER=true \
-  my-matomo-receiver
+cp env.example .env
+# 填写 STARROCKS_DSN、STARROCKS_FE_HTTP、REDIS_*；使用独立测试库和 Redis DB。
+go test ./...
+docker compose up --build
+curl -f http://127.0.0.1:8080/ready
 ```
+
+六张目标表由 [deploy/starrocks_schema.sql](./deploy/starrocks_schema.sql) 定义。真实链路验证见 [docs/e2e_validation.md](./docs/e2e_validation.md)。
+
+## 生产发布
+
+生产 Compose 在 [deploy/docker](./deploy/docker)。构建脚本拒绝脏工作区，只从完整 Git SHA 构建并推送：
+
+```bash
+./build.sh
+# 输出 IMAGE_DIGEST_REF=registry.../matomo-receiver@sha256:...
+```
+
+把该 digest 写入生产 `.env` 的 `MATOMO_RECEIVER_IMAGE`，再执行定向重建：
+
+```bash
+docker compose config
+docker compose pull matomo-receiver
+docker compose up -d --no-deps matomo-receiver
+curl -f http://127.0.0.1:7378/ready
+```
+
+不要使用 `latest`、时间戳标签或 `docker compose down`。发布和回滚步骤见 [deploy/docker/README.md](./deploy/docker/README.md)。
+
+## 验证与观测
+
+- TDD 实施计划和发布门槛：[IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md)
+- 性能合同和测量方法：[docs/performance.md](./docs/performance.md)
+- 指标、日志和报警：[docs/ops_and_observability.md](./docs/ops_and_observability.md)
+- Prometheus 规则：[deploy/prometheus-alerts.yml](./deploy/prometheus-alerts.yml)
+
+`docs/php-go-*`、`docs/field_diff_report.md` 等旧文件是历史摸排快照，不代表当前运行合同；出现冲突时，以 `CONTEXT.md`、ADR、当前代码和真实验证结果为准。

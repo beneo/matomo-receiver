@@ -42,7 +42,3 @@ LIMIT 10;
 ## 观测
 - `curl http://localhost:8080/metrics` 检查批量写入 metrics。
 - 日志包含 request-id，可交叉排查。
-
-
-
-

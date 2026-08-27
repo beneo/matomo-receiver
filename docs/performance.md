@@ -1,632 +1,91 @@
-# 性能优化指南
+# 性能合同与验收
 
-本文档详细说明 matomo-receiver 的性能优化方案，包括 Redis Pipeline、Stream Load、多 Worker Batcher 等。
+性能优化必须服从两个业务目标：支持范围内的 PHP→Go 等价翻译，以及真实的 StarRocks 批量写入。不能用 mock、单函数 benchmark、HTTP 入队速度或理论行数替代完整链路吞吐。
 
-## 目录
+## 当前执行模型
 
-- [架构概览](#架构概览)
-- [P0: Redis Pipeline 优化](#p0-redis-pipeline-优化)
-- [P1: Stream Load 高吞吐量写入](#p1-stream-load-高吞吐量写入)
-- [P1: 多表并行写入](#p1-多表并行写入)
-- [P2: 多 Worker Batcher](#p2-多-worker-batcher)
-- [P2: VisitState 乐观锁](#p2-visitstate-乐观锁)
-- [水平扩展方案](#水平扩展方案)
-- [错误处理最佳实践](#错误处理最佳实践)
-- [配置参考](#配置参考)
-- [性能基准](#性能基准)
+- HTTP 只做入队前判定和请求级原子入队，不等待 flush。
+- 一个 Worker 顺序翻译 Batch，避免 Visit、Action、Goal 和订单共享状态竞争。
+- 同一 Batch 的六种非空固定 payload 可以并行发起普通同步 Stream Load。
+- 一种写入类型在一个 Batch 中只发一个固定 payload，使用稳定 label 重试。
+- 六种写入全部终态后，才原子发布绝对值 Redis 状态并处理下一 Batch。
 
----
+未启用、也不应作为调参项的路径：多 Worker 翻译、Merge Commit、2PC、按小批切换 SQL INSERT、有限次数重试和多实例水平写入。
 
-## 架构概览
+## 正式门槛
 
-### 数据流
+发布前必须在真实 Redis 和真实 StarRocks 上持续达到每秒 1,354 个支持范围 hit，并覆盖：
 
-```
-HTTP Request
-    │
-    ▼
-Handler → Tracker.Handle()
-    │
-    ▼
-Batcher.Submit() [异步，非阻塞]
-    │
-    ▼
-channel 队列 (5000 容量)
-    │
-    ▼
-后台 goroutine 循环
-    ├─ 每 200 条触发 Flush
-    └─ 每 3 秒触发 Flush
-    │
-    ▼
-Sink.Insert() [批量写入]
-    │
-    ├─ INSERT 模式: 批量 INSERT SQL
-    └─ Stream Load 模式: HTTP API
-    │
-    ▼
-StarRocks
+```text
+HTTP 解析/验证 → 原子入队 → 翻译 → 六类 Stream Load → Redis 状态发布
 ```
 
-### 优化前瓶颈分析
+验收期间必须同时满足：
 
-| 瓶颈 | 影响 | 严重程度 |
-|------|------|----------|
-| Redis 串行调用 | 每事件 4-7 次 Redis 调用 | ⚠️ 高 |
-| 多表顺序写入 | 3 表串行写入 | ⚠️ 中 |
-| 单 goroutine Flush | 无法利用多核 | ⚠️ 中 |
-| INSERT vs Stream Load | INSERT 性能较低 | ⚠️ 中 |
+- 队列深度在稳态下不持续增长；
+- 没有 HTTP 503、坏 hit、意外过滤或未终态 Batch；
+- 六类写入行数与输入夹具的精确预期一致；
+- Redis 发布状态与 StarRocks 已终态数据一致；
+- 记录持续时间、总 hit、实际 hit/s、Batch 分布、HTTP 延迟、flush 延迟、CPU、内存、Redis 操作和各类 Stream Load 请求/延迟；
+- 运行结束后精确核对测试库、Redis DB 和容器残留。
 
-### 优化后效果
+`cmd/perf-load` 是该门槛的固定载荷生成器。它每秒发送一个包含 1,354 个真实子 hit 的 Bulk：1,100 pageview、200 个自动 Event Goal、40 个站内搜索、7 个购物车和 7 个对应订单；每个请求都校验 HTTP 200、`tracked=1354` 和 `invalid=0`。
 
-| 优化项 | 优化前 | 优化后 | 改善 |
-|--------|--------|--------|------|
-| Redis 调用 | 4200 次/批 | 3 次/批 | **99.9%** |
-| 多表写入 | 串行 3 次 | 并行 1 次 | **~3x** |
-| 写入吞吐量 | ~1K rows/s | ~100K rows/s | **10-100x** |
+## 2026-08-27 真链路结果
 
----
+环境：macOS 14.8.2 arm64、Go 1.25.4、原生 linux/arm64 `starrocks/allin1-ubuntu:3.4.5` 单 FE/BE Docker 容器、独立测试库、独立 Redis DB。Receiver 启用了鉴权、Goal、排除规则、Visit、启发式归因、设备识别、GeoIP、referrer、当前 Batch 恢复记录和六类正式 Stream Load；没有 mock、SQL INSERT 或省略链路。
 
-## P0: Redis Pipeline 优化
+修复前的两轮完整结果：
 
-### 问题描述
+| 配置 | offered | tracked | HTTP 503 请求 | 实际接受率 | 翻译累计 | 写入墙钟累计 |
+|---|---:|---:|---:|---:|---:|---:|
+| `BATCH_SIZE=200` | 81,240 | 55,514 | 19 | 919.7 hit/s | 30.05 s | 36.10 s |
+| `BATCH_SIZE=1000`、旧 Action SQL | 81,240 | 48,744 | 24 | 812.4 hit/s | 52.09 s | 14.55 s |
 
-优化前，ActionCache 的 `GetOrCreate` 方法为每个 action 执行 1-3 次 Redis 调用：
+第二轮分段计时证明，1000-hit Batch 的 Redis Action pipeline 只有 0.6–14 ms，但 Action 事实源的 1000 段 `(hash=? AND type=?) OR ...` 查询需要 0.54–1.45 s。对同一组 1000 个真实键做 StarRocks A/B，旧 OR SQL 为 1.07–1.54 s，改为 `hash IN (...) AND type IN (...)` 后为 0.03–0.06 s，返回行数相同；最终仍在内存按完整 `name+type` 复核，因此 CRC32 碰撞不会合并身份。
 
-```go
-// 优化前：每事件最多 7 种 action 类型
-// 200 事件批次最坏情况：200 × 7 × 3 = 4200 次 Redis 调用
-for _, evt := range events {
-    m.actionCache.GetOrCreate(ctx, evt.URL, ActionTypeURL)           // 1-3 次
-    m.actionCache.GetOrCreate(ctx, evt.ActionName, ActionTypeTitle)  // 1-3 次
-    m.actionCache.GetOrCreate(ctx, evt.EventCategory, ...)           // 1-3 次
-    // ... 最多 7 种类型
-}
-```
+修复 Action SQL 并使用 `BATCH_SIZE=1000` 后，60 秒正式结果：
 
-### 解决方案
+- 60/60 请求成功，81,240/81,240 hit 被接受，0 invalid、0 HTTP 503、0 schedule miss，实际接受率 1,354 hit/s；
+- HTTP p50 153.75 ms、p95 244.03 ms、max 321.20 ms；
+- 92 个 Batch，平均 883.04 hit/Batch；翻译累计 9.64 s，写入墙钟累计 19.89 s；
+- 队列采样峰值 1,305/5,000，反复回到 0，结束后队列和恢复记录持续为 0；
+- 所有 Stream Load 都在第一次成功，0 重试、0 过滤、0 坏 hit；
+- 最终行数精确为 action 82,808、visit 80,820、link 80,400、conversion 12,420、conversion_unique 420、conversion_item 840；悬空关联、重复订单、错误 Goal/订单收入均为 0；
+- Receiver 采样峰值约 56% 单核、RSS 约 191 MiB；StarRocks 采样峰值约 62% 单核、约 2.04 GiB；测试结束时 Redis 为 244,451 key、107.40 MiB。
 
-使用 Redis Pipeline 将批量操作合并为 3 次网络往返：
+这证明当前单 Worker 在该隔离环境和固定载荷下达到发布门槛；它不是生产集群容量、峰值余量或更高吞吐的承诺。改变载荷形状、Schema、StarRocks 拓扑或下列批量参数后必须重跑。
 
-```go
-// 优化后：3 次网络往返
-result, newEntries, err := m.actionCache.GetOrCreateBatchPipelined(ctx, allActions)
+生产迁移需要兼容旧 Go 写入的有符号 CRC32。Action 事实源加入“无符号值 + 对应旧有符号值”的同一 `IN` 查询后，重新清空独立测试库和 Redis DB、重建最终二进制并跑满 60 秒：60/60 请求、81,240/81,240 hit、0 invalid、0 HTTP 失败、0 schedule miss，仍为 1,354 hit/s；HTTP p50 138.86 ms、p95 151.54 ms、max 157.57 ms。结束后队列、租约和恢复记录均为 0，六表行数仍精确为 82,808 / 80,820 / 80,400 / 12,420 / 420 / 840，错误收入、重复订单和悬空 Action 引用均为 0。说明兼容候选没有破坏当前固定载荷门槛。
 
-// 内部实现：
-// 1. Pipeline GET - 一次获取所有已存在的 ID
-// 2. INCRBY - 一次分配所有新 ID
-// 3. Pipeline SET - 一次保存所有新映射
-```
+## 参数边界
 
-### 实现细节
+当前默认值：
 
-**文件**: `internal/cache/actioncache.go`
+| 参数 | 默认值 | 作用 |
+|---|---:|---|
+| `BATCH_SIZE` | 1000 hit | 达到该数量立即冻结 Batch；该值已通过上述完整验收 |
+| `BATCH_INTERVAL_MS` | 3000 ms | 未满批的最大等待窗口 |
+| `BATCH_QUEUE` | 5000 hit | 进程内未翻译队列容量 |
+| `FLUSH_TIMEOUT_MS` | 3000 ms | 单次 Worker flush 调用边界 |
+| `STREAM_LOAD_TIMEOUT_MS` | 30000 ms | 单次 Stream Load HTTP 尝试超时 |
+| `STREAM_LOAD_RETRY_BACKOFF_MS` | 1000 ms | 固定 payload 重试退避 |
+| `SHUTDOWN_TIMEOUT_MS` | 30000 ms（生产模板） | 停止接收后的统一排空期限 |
 
-```go
-// GetOrCreateBatchPipelined 使用 Pipeline 批量处理 actions
-func (c *ActionCache) GetOrCreateBatchPipelined(ctx context.Context, actions []ActionRequest) (map[string]*ActionEntry, []*ActionEntry, error) {
-    // 1. 去重
-    uniqueActions := make(map[string]ActionRequest)
-    for _, a := range actions {
-        key := fmt.Sprintf("%s:%d", a.Name, a.Type)
-        uniqueActions[key] = a
-    }
+改变 `BATCH_SIZE` 或 `BATCH_INTERVAL_MS` 会同时影响吞吐、可见延迟、恢复记录大小和进程退出时可能丢失的队列 hit；必须重新跑完整验收。增大 `BATCH_QUEUE` 只扩大过载缓冲和潜在进程级损失窗口，不会提高 Worker 稳态能力。
 
-    // 2. Pipeline GET - 第 1 次网络往返
-    pipe := c.redis.Pipeline()
-    getCommands := make(map[string]*redis.StringCmd)
-    for key, a := range uniqueActions {
-        redisKey := actionKey(hashAction(a.Name), a.Type)
-        getCommands[key] = pipe.Get(ctx, redisKey)
-    }
-    pipe.Exec(ctx)
+## 判断瓶颈
 
-    // 3. 分类：已存在 vs 需要创建
-    var needCreate []string
-    for key, cmd := range getCommands {
-        if cmd.Err() == redis.Nil {
-            needCreate = append(needCreate, key)
-        }
-    }
+按顺序查看：
 
-    // 4. 批量分配 ID - 第 2 次网络往返
-    if len(needCreate) > 0 {
-        idStart, _ := c.redis.IncrBy(ctx, ActionIDCounterKey, int64(len(needCreate))).Result()
+1. `matomo_receiver_queue_depth` 与 `matomo_receiver_queue_oldest_hit_age_seconds`：持续增长说明完整处理能力小于输入速率。
+2. `matomo_receiver_batch_translation_duration_seconds`：定位翻译阶段。
+3. `matomo_receiver_stream_load_duration_seconds{write_type=...}` 与 attempts：定位具体写入类型。
+4. `matomo_receiver_recovery_operation_duration_seconds`：定位恢复记录编码或 Redis。
+5. `matomo_receiver_last_successful_flush_timestamp`：确认端到端是否仍在推进。
 
-        // 5. Pipeline SET - 第 3 次网络往返
-        pipe = c.redis.Pipeline()
-        for i, key := range needCreate {
-            id := idStart - int64(len(needCreate)) + int64(i) + 1
-            pipe.Set(ctx, redisKey, id, c.ttl)
-        }
-        pipe.Exec(ctx)
-    }
+只有证据证明单 Worker 翻译本身是瓶颈，才允许重新设计并发翻译；该设计必须同时解决所有共享状态键，不能仅按 visitor hash 分片。
 
-    return result, newEntries, nil
-}
-```
+## SQL INSERT 对照的边界
 
-### 配置
-
-```bash
-# 默认启用
-ENABLE_REDIS_PIPELINE=true
-```
-
----
-
-## P1: Stream Load 高吞吐量写入
-
-### 什么是 Stream Load
-
-Stream Load 是 StarRocks 提供的基于 HTTP 协议的同步导入方式，相比传统 INSERT SQL 有显著性能优势。
-
-### Stream Load vs INSERT 对比
-
-| 特性 | INSERT | Stream Load |
-|------|--------|-------------|
-| 协议 | MySQL | HTTP |
-| 吞吐量 | ~1K rows/s | ~100K rows/s |
-| 事务 | 每条独立 | 批量原子 |
-| 压缩 | 不支持 | GZIP/LZ4/ZSTD |
-| 适用场景 | 小批量、单条 | 批量导入 |
-
-### 使用场景推荐
-
-| 场景 | 数据量 | 推荐方式 |
-|------|--------|----------|
-| 单条插入 | 1 行 | INSERT |
-| 小批量 | <100 行 | INSERT |
-| 中批量 | 100-10000 行 | Stream Load |
-| 大批量 | >10000 行 | Stream Load |
-| 高并发写入 | 多并发 | Stream Load + Merge Commit |
-
-### 配置
-
-```bash
-# 基础配置
-STARROCKS_WRITE_MODE=stream_load     # insert | stream_load
-STARROCKS_FE_HTTP=fe-host:8030       # FE HTTP 地址
-STREAM_LOAD_TIMEOUT_MS=30000         # 请求超时
-
-# 性能优化
-STREAM_LOAD_COMPRESSION=true         # GZIP 压缩 (减少 60-80% 带宽)
-STREAM_LOAD_MAX_FILTER_RATIO=0       # 容错率 0-1 (0=严格模式)
-STREAM_LOAD_STRICT_MODE=true         # 严格模式
-
-# 重试配置
-STREAM_LOAD_MAX_RETRIES=3            # 最大重试次数
-STREAM_LOAD_RETRY_BACKOFF_MS=1000    # 重试退避时间
-```
-
-### Merge Commit (StarRocks v3.4+)
-
-Merge Commit 可以将多个并发的 Stream Load 请求合并为单个事务，显著减少事务开销。
-
-**适用场景**：
-- 高并发写入 (并发数 > 1)
-- 多实例部署
-
-**不适用场景**：
-- 单并发写入 (反而会增加延迟)
-
-```bash
-# Merge Commit 配置
-STREAM_LOAD_MERGE_COMMIT=true              # 启用
-STREAM_LOAD_MERGE_COMMIT_ASYNC=false       # 同步模式 (等待提交)
-STREAM_LOAD_MERGE_COMMIT_INTERVAL_MS=5000  # 合并窗口 5 秒
-STREAM_LOAD_MERGE_COMMIT_PARALLEL=2        # 并行度
-```
-
-### 实现细节
-
-**文件**: `internal/starrocks/streamload.go`
-
-```go
-// StreamLoadClient 使用 StarRocks Stream Load HTTP API
-type StreamLoadClient struct {
-    config     StreamLoadConfig
-    httpClient *http.Client
-}
-
-// Load 导入 JSON 数据
-func (c *StreamLoadClient) Load(ctx context.Context, table string, data []byte, opts ...StreamLoadOption) (*StreamLoadResponse, error) {
-    // 1. 准备请求体 (可能压缩)
-    body, contentEncoding, err := c.prepareBody(data)
-
-    // 2. 构建请求
-    req, _ := http.NewRequestWithContext(ctx, "PUT", url, body)
-    req.Header.Set("format", "json")
-    req.Header.Set("strip_outer_array", "true")
-    req.Header.Set("Expect", "100-continue")  // 避免无效传输
-
-    // 3. Merge Commit headers
-    if c.config.EnableMergeCommit {
-        req.Header.Set("enable_merge_commit", "true")
-        req.Header.Set("merge_commit_interval_ms", "5000")
-    }
-
-    // 4. 发送请求，自动重试
-    return c.doLoadWithRetry(ctx, req)
-}
-```
-
-### 响应状态处理
-
-| Status | 含义 | 处理方式 |
-|--------|------|----------|
-| Success | 成功 | 正常返回 |
-| Publish Timeout | 已提交但延迟可见 | 视为成功 |
-| Label Already Exists | 标签已存在 (重试导致) | 视为成功 |
-| Fail | 失败 | 检查是否可重试 |
-
----
-
-## P1: 多表并行写入
-
-### 问题描述
-
-优化前，多表写入是串行的：
-
-```go
-// 优化前：串行写入
-insertActions()  // 等待完成
-insertVisits()   // 等待完成
-insertLinks()    // 等待完成
-```
-
-### 解决方案
-
-使用 `errgroup` 并行写入：
-
-```go
-// 优化后：并行写入
-g, gCtx := errgroup.WithContext(ctx)
-
-g.Go(func() error { return insertActions(gCtx, rows) })
-g.Go(func() error { return insertVisits(gCtx, rows) })
-g.Go(func() error { return insertLinks(gCtx, rows) })
-
-return g.Wait()  // 等待所有完成
-```
-
-### 效果
-
-- 3 表串行 → 1 次并行等待
-- 延迟降低约 **3x**
-
----
-
-## P2: 多 Worker Batcher
-
-### 问题描述
-
-单 goroutine Batcher 无法充分利用多核 CPU。
-
-### 解决方案
-
-按 `visitor_id` hash 分片到多个 Worker：
-
-```go
-type ParallelBatcher struct {
-    workerCount int
-    queues      []chan model.Event  // 分片队列
-}
-
-// 根据 visitor_id hash 分配 worker
-func (b *ParallelBatcher) Submit(ctx context.Context, evt model.Event) error {
-    workerIdx := fnvHash(evt.VisitorID) % uint64(b.workerCount)
-    b.queues[workerIdx] <- evt
-    return nil
-}
-```
-
-### 优势
-
-1. **多核利用**：每个 Worker 独立运行
-2. **访客亲和性**：同一访客的事件由同一 Worker 处理，避免状态竞争
-3. **线性扩展**：Worker 数量可按 CPU 核心数配置
-
-### 配置
-
-```bash
-ENABLE_PARALLEL_BATCHER=true
-BATCHER_WORKER_COUNT=4              # 0 = CPU 核心数
-```
-
----
-
-## P2: VisitState 乐观锁
-
-### 问题描述
-
-多实例部署时，同一访客的事件可能被不同实例处理，导致 Redis 状态竞争。
-
-### 解决方案
-
-使用乐观锁 (版本号) 确保并发安全：
-
-```go
-type VisitState struct {
-    // ... 其他字段
-    Version int64 `json:"version"`  // 版本号
-}
-
-// SaveWithOptimisticLock 使用 Lua 脚本原子检查版本并更新
-func (s *VisitStateStore) SaveWithOptimisticLock(ctx context.Context, state *VisitState) error {
-    luaScript := `
-        local current = redis.call('GET', KEYS[1])
-        if current then
-            local state = cjson.decode(current)
-            if state.version ~= tonumber(ARGV[1]) then
-                return 0  -- 版本冲突
-            end
-        end
-        redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
-        return 1  -- 成功
-    `
-    state.Version++
-    result, _ := s.redis.Eval(ctx, luaScript, []string{key}, state.Version-1, data, ttl).Int64()
-    if result == 0 {
-        return ErrVersionConflict
-    }
-    return nil
-}
-```
-
-### 冲突处理策略
-
-1. **重试**：版本冲突时重新获取状态并重试
-2. **降级**：超过重试次数后使用普通 Save (最后写入生效)
-
----
-
-## 水平扩展方案
-
-### 架构
-
-```
-                    ┌─────────────────┐
-                    │  Load Balancer  │
-                    │ hash(visitor_id)│
-                    └────────┬────────┘
-                             │
-              ┌──────────────┼──────────────┐
-              │              │              │
-              ▼              ▼              ▼
-         Instance 1     Instance 2     Instance 3
-              │              │              │
-              └──────────────┼──────────────┘
-                             │
-                             ▼
-                      Redis Cluster
-                             │
-                             ▼
-                        StarRocks
-```
-
-### Nginx 配置
-
-```nginx
-upstream matomo_receivers {
-    # 按 visitor_id (_id 参数) hash 路由
-    hash $arg__id consistent;
-
-    server instance1:8080;
-    server instance2:8080;
-    server instance3:8080;
-}
-
-server {
-    location /matomo.php {
-        proxy_pass http://matomo_receivers;
-    }
-}
-```
-
-### 优势
-
-1. **访客亲和性**：同一访客的请求路由到同一实例
-2. **避免状态竞争**：减少 Redis 版本冲突
-3. **线性扩展**：添加实例即可提升吞吐量
-
----
-
-## 错误处理最佳实践
-
-### 错误分类
-
-| 类型 | 说明 | 处理方式 |
-|------|------|----------|
-| 可重试 | 网络超时、连接断开、临时不可用 | 自动重试 |
-| 不可重试 | 参数验证失败、数据格式错误 | 立即返回错误 |
-| 业务错误 | 访问被排除、认证失败 | 按业务逻辑处理 |
-
-### 重试配置
-
-```go
-// 默认重试配置
-var DefaultRetryConfig = RetryConfig{
-    MaxRetries:     3,      // 最大重试次数
-    InitialBackoff: 100,    // 初始退避 100ms
-    MaxBackoff:     5000,   // 最大退避 5s
-    Multiplier:     2.0,    // 退避倍数
-}
-```
-
-### 熔断器
-
-防止故障传播，快速失败：
-
-```go
-cb := errors.NewCircuitBreaker(
-    5,                    // 失败阈值
-    30 * time.Second,     // 熔断超时
-)
-
-err := errors.ExecuteWithCircuitBreaker(cb, func() error {
-    return streamLoadClient.Load(ctx, table, data)
-})
-```
-
-### 死信队列
-
-记录处理失败的事件：
-
-```go
-dlq := errors.NewDeadLetterQueue(1000, nil)
-
-// 处理失败时
-if err != nil && !errors.IsRetryable(err) {
-    dlq.Add(ctx, event, err, attempts)
-}
-```
-
----
-
-## 配置参考
-
-### 高吞吐量场景
-
-适用于 >10K events/s 的场景：
-
-```bash
-# Batch 配置
-BATCH_SIZE=1000
-BATCH_INTERVAL_MS=2000
-BATCH_QUEUE=20000
-
-# Stream Load
-STARROCKS_WRITE_MODE=stream_load
-STREAM_LOAD_COMPRESSION=true
-STREAM_LOAD_MERGE_COMMIT=true
-STREAM_LOAD_MERGE_COMMIT_INTERVAL_MS=5000
-
-# 多 Worker
-ENABLE_PARALLEL_BATCHER=true
-BATCHER_WORKER_COUNT=4
-
-# Redis Pipeline
-ENABLE_REDIS_PIPELINE=true
-```
-
-### 低延迟场景
-
-适用于要求 <1s 延迟的场景：
-
-```bash
-# Batch 配置
-BATCH_SIZE=100
-BATCH_INTERVAL_MS=500
-BATCH_QUEUE=10000
-
-# Stream Load (不使用 Merge Commit)
-STARROCKS_WRITE_MODE=stream_load
-STREAM_LOAD_COMPRESSION=false
-STREAM_LOAD_MERGE_COMMIT=false
-
-# 多 Worker
-ENABLE_PARALLEL_BATCHER=true
-BATCHER_WORKER_COUNT=2
-```
-
-### 资源受限场景
-
-适用于单机、小规模部署：
-
-```bash
-# Batch 配置
-BATCH_SIZE=200
-BATCH_INTERVAL_MS=3000
-BATCH_QUEUE=5000
-
-# INSERT 模式 (更简单)
-STARROCKS_WRITE_MODE=insert
-
-# 单 Worker
-ENABLE_PARALLEL_BATCHER=false
-```
-
----
-
-## 性能基准
-
-### 测试环境
-
-- CPU: 8 核
-- 内存: 16 GB
-- Redis: 单节点
-- StarRocks: 1 FE + 3 BE
-
-### 基准结果
-
-| 配置 | 吞吐量 | 延迟 (P99) | CPU |
-|------|--------|-----------|-----|
-| 默认 (INSERT) | 2K events/s | 50ms | 20% |
-| + Redis Pipeline | 8K events/s | 30ms | 25% |
-| + 并行写入 | 15K events/s | 25ms | 35% |
-| + Stream Load | 50K events/s | 20ms | 40% |
-| + Merge Commit | 80K events/s | 100ms | 50% |
-| + 多 Worker | 120K events/s | 80ms | 70% |
-
-### 注意事项
-
-1. **Merge Commit 增加延迟**：合并窗口会增加数据可见延迟
-2. **压缩消耗 CPU**：GZIP 压缩会增加 CPU 使用
-3. **多 Worker 增加内存**：每个 Worker 独立的批次缓冲区
-
----
-
-## 监控指标
-
-### 关键指标
-
-| 指标 | 说明 | 告警阈值 |
-|------|------|----------|
-| `batch_insert_duration` | 批次写入延迟 | P99 > 5s |
-| `batch_insert_errors` | 批次写入失败 | > 1% |
-| `queue_length` | 队列积压 | > 80% 容量 |
-| `redis_pipeline_duration` | Redis Pipeline 延迟 | P99 > 100ms |
-
-### Prometheus 指标
-
-```promql
-# 写入吞吐量
-rate(batch_insert_total[1m])
-
-# 写入延迟 P99
-histogram_quantile(0.99, rate(batch_insert_duration_bucket[5m]))
-
-# 错误率
-rate(batch_insert_errors_total[5m]) / rate(batch_insert_total[5m])
-
-# 队列积压
-queue_length / queue_capacity
-```
-
----
-
-## 故障排查
-
-### Stream Load 失败
-
-1. **检查 FE 地址**：确保 `STARROCKS_FE_HTTP` 配置正确
-2. **查看错误 URL**：响应中的 `ErrorURL` 包含详细错误信息
-3. **检查权限**：确保用户有 INSERT 权限
-
-```bash
-# 获取错误详情
-curl "http://be-host:8040/api/_load_error_log?file=error_log_xxx"
-```
-
-### Redis 连接问题
-
-1. **检查连接数**：确保 Redis 连接池足够
-2. **检查网络延迟**：Pipeline 对延迟敏感
-3. **检查内存**：确保 Redis 内存充足
-
-### 队列积压
-
-1. **增加 Worker 数量**：`BATCHER_WORKER_COUNT`
-2. **增加批次大小**：`BATCH_SIZE`
-3. **检查下游瓶颈**：StarRocks/Redis 性能
+多行 SQL INSERT 只允许出现在隔离的测试工具中，用于对同一行构造做真集群结果对照。正式二进制和环境变量不提供 INSERT 分支，PHP 的逐 hit INSERT 也不是性能基线或可部署方案。

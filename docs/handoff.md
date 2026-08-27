@@ -1,5 +1,11 @@
 # Matomo + CloudWeGo + StarRocks 交接说明
 
+> [!WARNING]
+> 本文是早期历史交接材料，不代表当前实现或发布合同。当前事实源见
+> [`CONTEXT.md`](../CONTEXT.md)、[`docs/adr`](./adr)、
+> [`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md) 和 [`README.md`](../README.md)。
+> 尤其不要采用本文中的批大小、逐表 SQL `INSERT`、`time_spent` 回填或模块接线描述。
+
 ## 背景/目标
 - 采集层用 Go/Hertz 全量兼容 Matomo Tracking API（/matomo.php），写入 StarRocks。
 - 后台继续使用 Matomo PHP（稳定 release 分支，禁止 dev），只读 StarRocks，同库同表。

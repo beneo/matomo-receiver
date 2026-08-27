@@ -1,5 +1,10 @@
 # ActionManager 重构文档
 
+> [!WARNING]
+> 本文记录早期重构过程，只用于追溯，不是当前 Action、哈希、缓存或写入语义的事实源。
+> 当前合同与决定见 [`CONTEXT.md`](../CONTEXT.md)、[`docs/adr`](./adr) 和
+> [`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md)；当前行为必须以代码和测试实查。
+
 ## 背景
 
 原架构中 Tracker 层和 Sink 层都在处理 Action 创建，导致职责重叠和数据一致性问题。
