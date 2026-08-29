@@ -89,7 +89,7 @@ func NextActionIDBatch(count int) ([]int64, error) {
 	}
 
 	ids := make([]int64, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		ids[i] = actionNode.Generate().Int64()
 	}
 	return ids, nil

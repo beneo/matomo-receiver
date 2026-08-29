@@ -407,10 +407,8 @@ func (m *visitManager) updateVisitInMemory(visit *domain.Visit, event *domain.Ev
 
 	// Calculate time spent on previous action
 	if !visit.LastActionTime.IsZero() {
-		timeSpent := int(event.Timestamp.Sub(visit.LastActionTime).Seconds())
-		if timeSpent > 1800 {
-			timeSpent = 1800 // Cap at 30 minutes
-		}
+		// Cap at 30 minutes
+		timeSpent := min(int(event.Timestamp.Sub(visit.LastActionTime).Seconds()), 1800)
 		if timeSpent > 0 {
 			visit.TotalTime += timeSpent
 			event.TimeSpentRefAction = timeSpent

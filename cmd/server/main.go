@@ -638,7 +638,7 @@ func parseTrustedCIDRs(s string) []*net.IPNet {
 		return nil
 	}
 	var cidrs []*net.IPNet
-	for _, cidr := range strings.Split(s, ",") {
+	for cidr := range strings.SplitSeq(s, ",") {
 		cidr = strings.TrimSpace(cidr)
 		if cidr == "" {
 			continue

@@ -4,6 +4,7 @@ package test
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -194,7 +195,7 @@ func (tdb *TestDB) queryVisit(t *testing.T, idVisit int64) *VisitRow {
 		&v.CustomDimension4, &v.CustomDimension5,
 	)
 
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	require.NoError(t, err, "查询 log_visit 失败")
@@ -236,7 +237,7 @@ func (tdb *TestDB) queryLatestVisit(t *testing.T) *VisitRow {
 		&v.CustomDimension4, &v.CustomDimension5,
 	)
 
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	require.NoError(t, err, "查询最新 log_visit 失败")

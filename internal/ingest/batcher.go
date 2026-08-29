@@ -307,14 +307,8 @@ func (b *Batcher) retryDelay(attempt int) time.Duration {
 	if attempt <= 0 || b.retryBackoff <= 0 {
 		return 0
 	}
-	maxMultiplier := int(flushRetryMaxBackoff / b.retryBackoff)
-	if maxMultiplier < 1 {
-		maxMultiplier = 1
-	}
-	if attempt > maxMultiplier {
-		attempt = maxMultiplier
-	}
-	return time.Duration(attempt) * b.retryBackoff
+	maxMultiplier := max(int(flushRetryMaxBackoff/b.retryBackoff), 1)
+	return time.Duration(min(attempt, maxMultiplier)) * b.retryBackoff
 }
 
 // Enqueue atomically adds every event from one HTTP request to the queue.

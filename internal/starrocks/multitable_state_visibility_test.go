@@ -1783,7 +1783,7 @@ func TestMultiTableSinkCreatesCartUpdateWithQuantityTotal(t *testing.T) {
 	if len(itemWrites[0].args) != 2*itemRowWidth {
 		t.Fatalf("cart item args = %d, want two complete rows", len(itemWrites[0].args))
 	}
-	for row := 0; row < 2; row++ {
+	for row := range 2 {
 		if got := itemWrites[0].args[row*itemRowWidth+4].Value; got != "0" {
 			t.Fatalf("cart item %d idorder = %v, want 0", row, got)
 		}

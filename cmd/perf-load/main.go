@@ -105,14 +105,14 @@ func buildSecondBody(second int) ([]byte, error) {
 		requests = append(requests, "?"+values.Encode())
 	}
 
-	for index := 0; index < pageviewsPerSecond; index++ {
+	for index := range pageviewsPerSecond {
 		values := nextBase()
 		sequence := second*contractHitsPerSecond + index
 		values.Set("url", fmt.Sprintf("https://load.example/page/%d", sequence))
 		values.Set("action_name", "Performance Page")
 		appendRequest(values)
 	}
-	for index := 0; index < eventsPerSecond; index++ {
+	for index := range eventsPerSecond {
 		values := nextBase()
 		sequence := second*eventsPerSecond + index
 		values.Set("url", fmt.Sprintf("https://load.example/event/%d", sequence))
@@ -122,7 +122,7 @@ func buildSecondBody(second int) ([]byte, error) {
 		values.Set("e_v", "1.25")
 		appendRequest(values)
 	}
-	for index := 0; index < searchesPerSecond; index++ {
+	for index := range searchesPerSecond {
 		values := nextBase()
 		sequence := second*searchesPerSecond + index
 		values.Set("url", fmt.Sprintf("https://load.example/search/%d", sequence))
@@ -131,7 +131,7 @@ func buildSecondBody(second int) ([]byte, error) {
 		values.Set("search_count", "10")
 		appendRequest(values)
 	}
-	for index := 0; index < ecommercePairsPerSecond; index++ {
+	for index := range ecommercePairsPerSecond {
 		visitorID := fmt.Sprintf("%016x", visitorSequence)
 		visitorSequence++
 		base := func() url.Values {
@@ -236,10 +236,7 @@ func runLoad(endpoint string, bodies [][]byte) (loadSummary, error) {
 	slices.Sort(durations)
 	offeredHits := len(bodies) * contractHitsPerSecond
 	span := lastCompletion.Sub(start).Seconds()
-	denominator := float64(len(bodies))
-	if span > denominator {
-		denominator = span
-	}
+	denominator := max(float64(len(bodies)), span)
 	summary := loadSummary{
 		Seconds:                len(bodies),
 		HTTPRequests:           len(bodies),

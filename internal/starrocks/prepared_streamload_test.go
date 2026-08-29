@@ -333,7 +333,7 @@ func TestPreparedBatchRetriesOnlyFailedStreamLoadWithFixedLabelAndBody(t *testin
 			writeType: fmt.Sprintf("write-%d", index),
 			table:     table,
 			label:     fmt.Sprintf("fixed-label-%d", index),
-			body:      []byte(fmt.Sprintf(`[{"row":%d}]`, index)),
+			body:      fmt.Appendf(nil, `[{"row":%d}]`, index),
 			rowCount:  1,
 		})
 	}

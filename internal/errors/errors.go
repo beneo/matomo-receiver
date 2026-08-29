@@ -258,11 +258,8 @@ var DefaultRetryConfig = RetryConfig{
 // CalculateBackoff 计算退避时间
 func (c *RetryConfig) CalculateBackoff(attempt int) int {
 	backoff := float64(c.InitialBackoff)
-	for i := 0; i < attempt; i++ {
+	for range attempt {
 		backoff *= c.Multiplier
 	}
-	if int(backoff) > c.MaxBackoff {
-		return c.MaxBackoff
-	}
-	return int(backoff)
+	return min(int(backoff), c.MaxBackoff)
 }

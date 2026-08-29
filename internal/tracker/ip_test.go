@@ -72,6 +72,24 @@ func TestAnonymizeIP_IPv6(t *testing.T) {
 			maskIPv6: 3,
 			want:     "2001:db8:85a3:8d3:1319::", // Go collapses multiple zeros
 		},
+		{
+			name:     "mask 7 groups",
+			ip:       "2001:db8:85a3:8d3:1319:8a2e:370:7348",
+			maskIPv6: 7,
+			want:     "2001::",
+		},
+		{
+			name:     "mask 0 clamps to 1",
+			ip:       "2001:db8:85a3:8d3:1319:8a2e:370:7348",
+			maskIPv6: 0,
+			want:     "2001:db8:85a3:8d3:1319:8a2e:370:0",
+		},
+		{
+			name:     "mask 8 clamps to 7",
+			ip:       "2001:db8:85a3:8d3:1319:8a2e:370:7348",
+			maskIPv6: 8,
+			want:     "2001::",
+		},
 	}
 
 	for _, tt := range tests {

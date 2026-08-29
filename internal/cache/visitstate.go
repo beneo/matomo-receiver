@@ -349,12 +349,8 @@ func (s *VisitStateStore) UpdateCandidate(state *VisitState, eventTime time.Time
 	// they do not create log_link_visit_action rows or increment action counters.
 	if !state.LastActionTime.IsZero() {
 		timeSpent = int(eventTime.Sub(state.LastActionTime).Seconds())
-		if timeSpent < 0 {
-			timeSpent = 0
-		}
-		if timeSpent > 1800 { // Cap at 30 minutes
-			timeSpent = 1800
-		}
+		timeSpent = max(timeSpent, 0)
+		timeSpent = min(timeSpent, 1800) // Cap at 30 minutes
 	}
 
 	// Update total time

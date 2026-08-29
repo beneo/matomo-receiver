@@ -35,7 +35,7 @@ func BenchmarkDeviceDetector_Parse(b *testing.B) {
 	for _, tc := range testCases {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				_ = dd.Parse(tc.ua)
 			}
 		})
@@ -53,9 +53,8 @@ func BenchmarkDeviceDetector_Parse_Cached(b *testing.B) {
 	// Warm up cache
 	dd.Parse(ua)
 
-	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = dd.Parse(ua)
 	}
 }

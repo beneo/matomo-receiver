@@ -252,11 +252,7 @@ func (m *MultiTableSink) Prepare(ctx context.Context, events []model.Event) (ing
 			if !found {
 				continue
 			}
-			totalTime := 1 + int(evt.EventTime.Sub(state.FirstActionTime).Seconds())
-			if totalTime < 0 {
-				totalTime = 0
-			}
-			state.TotalTime = totalTime
+			state.TotalTime = max(1+int(evt.EventTime.Sub(state.FirstActionTime).Seconds()), 0)
 			visitRows[state.IDVisit] = buildVisitRowFromState(state)
 			visitEventIDs[state.IDVisit] = appendUniqueEventID(visitEventIDs[state.IDVisit], evt.EventID)
 			continue
@@ -1109,10 +1105,8 @@ func (m *MultiTableSink) mapActionRowsToEvents(
 }
 
 func appendUniqueEventID(eventIDs []string, eventID string) []string {
-	for _, existing := range eventIDs {
-		if existing == eventID {
-			return eventIDs
-		}
+	if slices.Contains(eventIDs, eventID) {
+		return eventIDs
 	}
 	return append(eventIDs, eventID)
 }
@@ -1406,7 +1400,7 @@ func fnv64a(s string) uint64 {
 		prime64  = 1099511628211
 	)
 	hash := uint64(offset64)
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		hash ^= uint64(s[i])
 		hash *= prime64
 	}

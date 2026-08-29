@@ -90,11 +90,8 @@ func (v *Visit) ShouldIncrementAction(isPing bool) bool {
 func (v *Visit) RecordAction(actionTime time.Time, actionURLID, actionNameID *int64, isPing bool, isEvent bool) {
 	// Calculate time spent on previous action
 	if !v.LastActionTime.IsZero() && !isPing {
-		timeSpent := int(actionTime.Sub(v.LastActionTime).Seconds())
 		// Cap at 30 minutes (Matomo default)
-		if timeSpent > 1800 {
-			timeSpent = 1800
-		}
+		timeSpent := min(int(actionTime.Sub(v.LastActionTime).Seconds()), 1800)
 		if timeSpent > 0 {
 			v.TotalTime += timeSpent
 		}

@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -55,7 +56,7 @@ func TestBatcherQueueFull(t *testing.T) {
 
 	ctx := t.Context()
 	_ = b.Submit(ctx, model.Event{SiteID: 1})
-	if err := b.Submit(ctx, model.Event{SiteID: 1}); err != ErrQueueFull {
+	if err := b.Submit(ctx, model.Event{SiteID: 1}); !errors.Is(err, ErrQueueFull) {
 		t.Fatalf("expected queue full, got %v", err)
 	}
 }

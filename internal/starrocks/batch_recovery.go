@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -404,10 +405,8 @@ func (m *MultiTableSink) validateRecoveryRecord(record *batchRecoveryRecord, don
 	if record.HitCount <= 0 || record.HitCount != len(record.EventIDs) {
 		return fmt.Errorf("batch recovery hit count does not match event IDs")
 	}
-	for _, eventID := range record.EventIDs {
-		if eventID == "" {
-			return fmt.Errorf("batch recovery contains an empty event ID")
-		}
+	if slices.Contains(record.EventIDs, "") {
+		return fmt.Errorf("batch recovery contains an empty event ID")
 	}
 	if m == nil || m.conversionWriter == nil {
 		return fmt.Errorf("six-table recovery requires conversion support")

@@ -301,7 +301,7 @@ func (c *StreamLoadClient) fetchRejectedRows(ctx context.Context, errorURL strin
 	}
 	marker := []byte("Row: ")
 	rows := make([]json.RawMessage, 0)
-	for _, line := range bytes.Split(body, []byte{'\n'}) {
+	for line := range bytes.SplitSeq(body, []byte{'\n'}) {
 		index := bytes.LastIndex(line, marker)
 		if index < 0 {
 			continue

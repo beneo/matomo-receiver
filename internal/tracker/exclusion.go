@@ -52,8 +52,7 @@ func compileParamPatterns(patterns []string) []*regexp.Regexp {
 		var regexPattern string
 
 		// @prefix matching
-		if strings.HasPrefix(pattern, "@") {
-			prefix := strings.TrimPrefix(pattern, "@")
+		if prefix, ok := strings.CutPrefix(pattern, "@"); ok {
 			// Escape regex special chars in prefix
 			escaped := regexp.QuoteMeta(prefix)
 			regexPattern = "^" + escaped + ".*"

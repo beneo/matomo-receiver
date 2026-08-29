@@ -53,7 +53,7 @@ func validateEventAgainstSupportedSchema(event model.Event) error {
 		}
 	}
 	if event.ProductCategory != "" {
-		for _, category := range strings.Split(event.ProductCategory, ",") {
+		for category := range strings.SplitSeq(event.ProductCategory, ",") {
 			if err := validateMaxBytes("product_category", strings.TrimSpace(category), actionNameMaxBytes); err != nil {
 				return err
 			}

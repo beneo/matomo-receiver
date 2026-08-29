@@ -186,8 +186,8 @@ func (g *requestGenerator) Generate100Requests() []testRequest {
 		"http://example.com/contact",
 	}
 
-	for v := 0; v < 5; v++ {
-		for p := 0; p < 10; p++ {
+	for v := range 5 {
+		for p := range 10 {
 			t := now.Add(time.Duration(v*10+p) * time.Second)
 			requests = append(requests, testRequest{
 				query:      g.pageview(v, pages[p], urls[p], t, fmt.Sprintf("user_%d", v)),
@@ -198,7 +198,7 @@ func (g *requestGenerator) Generate100Requests() []testRequest {
 
 	// 20 条新访客 pageview (访客 5-9，各 4 页)
 	for v := 5; v < 10; v++ {
-		for p := 0; p < 4; p++ {
+		for p := range 4 {
 			t := now.Add(time.Duration(50+(v-5)*4+p) * time.Second)
 			requests = append(requests, testRequest{
 				query:      g.pageview(v, pages[p%10], urls[p%10], t, ""),
@@ -215,7 +215,7 @@ func (g *requestGenerator) Generate100Requests() []testRequest {
 		{"Link", "Click", "External"},
 		{"Banner", "View", "Promo"},
 	}
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		e := events[i%5]
 		t := now.Add(time.Duration(70+i) * time.Second)
 		requests = append(requests, testRequest{
@@ -226,7 +226,7 @@ func (g *requestGenerator) Generate100Requests() []testRequest {
 
 	// 5 条站内搜索
 	searches := []string{"手机", "电脑", "耳机", "平板", "配件"}
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		t := now.Add(time.Duration(80+i) * time.Second)
 		requests = append(requests, testRequest{
 			query:      g.search(i%5, searches[i], "电子产品", 10+i*5, t),
@@ -235,7 +235,7 @@ func (g *requestGenerator) Generate100Requests() []testRequest {
 	}
 
 	// 5 条目标转化
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		t := now.Add(time.Duration(85+i) * time.Second)
 		requests = append(requests, testRequest{
 			query:      g.goal(i%5, 1, float64(100+i*50), t),
@@ -244,7 +244,7 @@ func (g *requestGenerator) Generate100Requests() []testRequest {
 	}
 
 	// 5 条电商订单
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		t := now.Add(time.Duration(90+i) * time.Second)
 		orderID := fmt.Sprintf("ORD-%d", 1000+i)
 		requests = append(requests, testRequest{
@@ -254,7 +254,7 @@ func (g *requestGenerator) Generate100Requests() []testRequest {
 	}
 
 	// 3 条外链点击
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		t := now.Add(time.Duration(95+i) * time.Second)
 		requests = append(requests, testRequest{
 			query:      g.outlink(i%5, fmt.Sprintf("http://external-%d.com", i), t),
@@ -263,7 +263,7 @@ func (g *requestGenerator) Generate100Requests() []testRequest {
 	}
 
 	// 2 条下载追踪
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		t := now.Add(time.Duration(98+i) * time.Second)
 		requests = append(requests, testRequest{
 			query:      g.download(i%5, fmt.Sprintf("http://example.com/file-%d.pdf", i), t),

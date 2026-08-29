@@ -136,10 +136,7 @@ func (l *SingleWriterLease) Maintain(ctx context.Context) <-chan error {
 			result <- ErrLeaseLost
 			return
 		}
-		interval := l.ttl / 3
-		if interval < time.Millisecond {
-			interval = time.Millisecond
-		}
+		interval := max(l.ttl/3, time.Millisecond)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {

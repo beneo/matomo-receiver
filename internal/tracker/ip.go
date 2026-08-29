@@ -99,8 +99,7 @@ func (p *IPProcessor) ProcessIP(remoteIP string, headers map[string]string) (str
 	if xff != "" {
 		// X-Forwarded-For format: client, proxy1, proxy2, ...
 		// Take the first non-trusted-proxy IP from the left
-		ips := strings.Split(xff, ",")
-		for _, ip := range ips {
+		for ip := range strings.SplitSeq(xff, ",") {
 			ip = strings.TrimSpace(ip)
 			if ip == "" {
 				continue
@@ -152,14 +151,10 @@ func AnonymizeIP(ipStr string, maskIPv4, maskIPv6 int) string {
 	// Handle IPv4
 	if ip4 := ip.To4(); ip4 != nil {
 		// Validate mask range
-		if maskIPv4 < 1 {
-			maskIPv4 = 1
-		} else if maskIPv4 > 3 {
-			maskIPv4 = 3
-		}
+		maskIPv4 = min(max(maskIPv4, 1), 3)
 
 		// Zero the last N octets
-		for i := 0; i < maskIPv4; i++ {
+		for i := range maskIPv4 {
 			ip4[3-i] = 0
 		}
 		return ip4.String()
@@ -172,14 +167,10 @@ func AnonymizeIP(ipStr string, maskIPv4, maskIPv6 int) string {
 	}
 
 	// Validate mask range (IPv6 has 8 groups of 2 bytes)
-	if maskIPv6 < 1 {
-		maskIPv6 = 1
-	} else if maskIPv6 > 7 {
-		maskIPv6 = 7
-	}
+	maskIPv6 = min(max(maskIPv6, 1), 7)
 
 	// Zero the last N groups (each group is 2 bytes)
-	for i := 0; i < maskIPv6; i++ {
+	for i := range maskIPv6 {
 		idx := 15 - (i * 2)
 		if idx >= 0 {
 			ip6[idx] = 0

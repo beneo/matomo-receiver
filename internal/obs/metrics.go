@@ -436,10 +436,7 @@ func SetRecoveryRecord(present bool, hits, rawBytes, storedBytes int, age time.D
 	recoveryRecordHits.Set(float64(hits))
 	recoveryRecordRawBytes.Set(float64(rawBytes))
 	recoveryRecordStoredBytes.Set(float64(storedBytes))
-	if age < 0 {
-		age = 0
-	}
-	recoveryRecordCreatedAt.Store(time.Now().Add(-age).UnixNano())
+	recoveryRecordCreatedAt.Store(time.Now().Add(-max(age, 0)).UnixNano())
 }
 
 func ageSinceUnixNano(unixNano int64) float64 {

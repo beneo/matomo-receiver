@@ -35,7 +35,7 @@ func TestGenerateVisitorID(t *testing.T) {
 
 	// Test uniqueness: generate multiple IDs
 	ids := make(map[string]bool)
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		id, err := GenerateVisitorID()
 		if err != nil {
 			t.Fatalf("GenerateVisitorID() failed on iteration %d: %v", i, err)
@@ -60,7 +60,7 @@ func TestGenerateVisitorID(t *testing.T) {
 }
 
 func BenchmarkGenerateVisitorID(b *testing.B) {
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, err := GenerateVisitorID()
 		if err != nil {
 			b.Fatal(err)

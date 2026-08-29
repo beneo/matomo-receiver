@@ -3,6 +3,7 @@ package starrocks
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -94,9 +95,7 @@ func cloneEcommerceCartState(cart *cache.EcommerceCartState) *cache.EcommerceCar
 		return nil
 	}
 	cloned := &cache.EcommerceCartState{Items: make(map[int64]cache.EcommerceCartItemState, len(cart.Items))}
-	for skuID, item := range cart.Items {
-		cloned.Items[skuID] = item
-	}
+	maps.Copy(cloned.Items, cart.Items)
 	return cloned
 }
 

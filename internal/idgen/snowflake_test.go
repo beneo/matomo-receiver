@@ -37,11 +37,9 @@ func TestSnowflakeNoDuplicates(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// 并发生成测试
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < count/10; j++ {
+	for range 10 {
+		wg.Go(func() {
+			for range count / 10 {
 				id, err := NextVisitID()
 				if err != nil {
 					t.Errorf("NextVisitID 失败: %v", err)
@@ -54,7 +52,7 @@ func TestSnowflakeNoDuplicates(t *testing.T) {
 				ids[id] = true
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
