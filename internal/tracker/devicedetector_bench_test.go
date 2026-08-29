@@ -34,6 +34,14 @@ func BenchmarkDeviceDetector_Parse(b *testing.B) {
 
 	for _, tc := range testCases {
 		b.Run(tc.name, func(b *testing.B) {
+			// Warm the detector cache shared from the parent benchmark, so the
+			// loop measures the cached parse this benchmark is about. b.Loop()
+			// runs this closure exactly once, where the old b.N form was called
+			// again for the real run after a discarded N=1 pass that happened to
+			// do the warming; without an explicit warm-up the library's one-off
+			// regex setup lands inside the measured window instead.
+			dd.Parse(tc.ua)
+
 			b.ReportAllocs()
 			for b.Loop() {
 				_ = dd.Parse(tc.ua)
