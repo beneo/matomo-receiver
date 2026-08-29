@@ -1,7 +1,6 @@
 package tracker
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -176,7 +175,7 @@ func TestIsBulkRequest(t *testing.T) {
 func TestBulkHandler_Process_PartialFailure(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
 	handler := NewBulkHandler(parser, false)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	// Mix of valid and invalid requests
@@ -219,7 +218,7 @@ func TestBulkHandler_Process_PartialFailure(t *testing.T) {
 func TestBulkHandler_Process_TokenAuthPropagation(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
 	handler := NewBulkHandler(parser, false)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	// Bulk request with top-level token_auth
@@ -301,7 +300,7 @@ func TestBulkHandler_Process_SendImage(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			handler := NewBulkHandler(parser, tt.defaultSendImage)
-			ctx := context.Background()
+			ctx := t.Context()
 			now := time.Now()
 
 			request := "?idsite=1&rec=1&url=https://example.com"
@@ -341,7 +340,7 @@ func TestBulkHandler_Process_SendImage(t *testing.T) {
 func TestBulkHandler_Process_IgnoresSentAt(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
 	handler := NewBulkHandler(parser, false)
-	ctx := context.Background()
+	ctx := t.Context()
 	serverTime := time.Date(2024, 1, 15, 10, 0, 0, 0, time.Local)
 	clientTime := "2024-01-15 09:55:00"
 
@@ -379,7 +378,7 @@ func TestBulkHandler_Process_IgnoresSentAt(t *testing.T) {
 func TestBulkHandler_Process_EmptyRequests(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
 	handler := NewBulkHandler(parser, false)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	body := map[string]any{
@@ -405,7 +404,7 @@ func TestBulkHandler_Process_EmptyRequests(t *testing.T) {
 func TestBulkHandler_Process_AllInvalid(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
 	handler := NewBulkHandler(parser, false)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	body := map[string]any{

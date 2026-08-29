@@ -28,7 +28,7 @@ func TestBatcherFlushBySize(t *testing.T) {
 	b.Start()
 	defer b.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	ev1 := model.Event{SiteID: 1, EventType: "pageview"}
 	ev2 := model.Event{SiteID: 1, EventType: "pageview"}
 
@@ -53,7 +53,7 @@ func TestBatcherQueueFull(t *testing.T) {
 	b := NewBatcher(sink, 10, time.Second, 1, time.Second)
 	defer b.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	_ = b.Submit(ctx, model.Event{SiteID: 1})
 	if err := b.Submit(ctx, model.Event{SiteID: 1}); err != ErrQueueFull {
 		t.Fatalf("expected queue full, got %v", err)

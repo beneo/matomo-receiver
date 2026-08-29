@@ -1,13 +1,12 @@
 package tracker
 
 import (
-	"context"
 	"testing"
 )
 
 func TestExclusionChecker_IPExclusion(t *testing.T) {
 	checker := NewExclusionChecker()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	tests := []struct {
 		name        string
@@ -96,7 +95,7 @@ func TestExclusionChecker_IPExclusion(t *testing.T) {
 
 func TestExclusionChecker_UAExclusion(t *testing.T) {
 	checker := NewExclusionChecker()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	tests := []struct {
 		name        string
@@ -161,7 +160,7 @@ func TestExclusionChecker_UAExclusion(t *testing.T) {
 
 func TestExclusionChecker_BotDetection(t *testing.T) {
 	checker := NewExclusionChecker()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	tests := []struct {
 		name        string
@@ -248,7 +247,7 @@ func TestExclusionChecker_BotDetection(t *testing.T) {
 
 func TestNoopExclusionChecker(t *testing.T) {
 	checker := NewNoopExclusionChecker()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	req := &ParsedRequest{
 		ClientIP:  "192.168.1.100",

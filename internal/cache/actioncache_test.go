@@ -1,7 +1,6 @@
 package cache
 
 import (
-	"context"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -38,7 +37,7 @@ func TestGetOrCreateBatchPipelined_Empty(t *testing.T) {
 	defer cleanup()
 
 	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	result, newEntries, err := cache.GetOrCreateBatchPipelined(ctx, nil)
 	if err != nil {
@@ -57,7 +56,7 @@ func TestGetOrCreateBatchPipelined_AllNew(t *testing.T) {
 	defer cleanup()
 
 	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	actions := []ActionRequest{
 		{Name: "https://example.com/page1", Type: ActionTypeURL},
@@ -96,7 +95,7 @@ func TestGetOrCreateBatchPipelined_AllExisting(t *testing.T) {
 	defer cleanup()
 
 	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	actions := []ActionRequest{
 		{Name: "https://example.com/page1", Type: ActionTypeURL},
@@ -141,7 +140,7 @@ func TestGetOrCreateBatchPipelined_MixedExistingAndNew(t *testing.T) {
 	defer cleanup()
 
 	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// 先创建一些
 	existing := []ActionRequest{
@@ -188,7 +187,7 @@ func TestGetOrCreateBatchPipelined_Deduplication(t *testing.T) {
 	defer cleanup()
 
 	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// 重复的 actions
 	actions := []ActionRequest{
@@ -218,7 +217,7 @@ func TestGetOrCreateBatchPipelined_EmptyNames(t *testing.T) {
 	defer cleanup()
 
 	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	actions := []ActionRequest{
 		{Name: "", Type: ActionTypeURL}, // 空名称，应该被忽略
@@ -246,7 +245,7 @@ func TestGetOrCreateBatchPipelined_SameNameDifferentType(t *testing.T) {
 	defer cleanup()
 
 	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// 相同名称，不同类型
 	actions := []ActionRequest{
@@ -356,7 +355,7 @@ func TestGetOrCreateBatchPipelined_IDSequence(t *testing.T) {
 	defer cleanup()
 
 	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// 第一批
 	batch1 := []ActionRequest{
@@ -570,7 +569,7 @@ func TestGetOrCreateBatchPipelined_URLNormalization(t *testing.T) {
 	defer cleanup()
 
 	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	actions := []ActionRequest{
 		{Name: "http://example.com/page1", Type: ActionTypeURL},
@@ -676,7 +675,7 @@ func TestGetOrCreateBatchPipelined_URLNormalizationDedup(t *testing.T) {
 	defer cleanup()
 
 	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Same normalized URL with different protocols should NOT be deduplicated
 	// because they result in different normalized URLs (just without protocol)
@@ -714,7 +713,7 @@ func TestGetOrCreateBatchPipelined_URLNormalizationCacheHit(t *testing.T) {
 	defer cleanup()
 
 	cache := &ActionCache{redis: client, ttl: DefaultActionTTL}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// First request
 	actions1 := []ActionRequest{

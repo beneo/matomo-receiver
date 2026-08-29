@@ -138,7 +138,7 @@ func TestFinishRecoveredBatchRetriesSameFrozenBatchBeforeServing(t *testing.T) {
 func TestFinishRecoveredBatchHonorsStartupCancellation(t *testing.T) {
 	prepared := &scriptedPreparedBatch{failures: 1000}
 	recoverer := &scriptedBatchRecoverer{prepared: prepared, found: true}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
 	defer cancel()
 
 	found, err := finishRecoveredBatch(ctx, recoverer, time.Millisecond, time.Millisecond)
@@ -162,7 +162,7 @@ func TestRetryStartupDependencySurvivesTransientFailures(t *testing.T) {
 }
 
 func TestRetryStartupDependencyStopsOnProcessCancellation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
 	defer cancel()
 	attempts := 0
 	_, err := retryStartupDependency(ctx, time.Millisecond, func(context.Context) (string, error) {

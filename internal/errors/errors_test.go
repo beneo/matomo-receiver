@@ -163,7 +163,7 @@ func TestBatchErrorHandler(t *testing.T) {
 
 func TestRetry_Success(t *testing.T) {
 	attempts := 0
-	err := Retry(context.Background(), RetryConfig{MaxRetries: 3, InitialBackoff: 10, Multiplier: 1.0}, func(ctx context.Context) error {
+	err := Retry(t.Context(), RetryConfig{MaxRetries: 3, InitialBackoff: 10, Multiplier: 1.0}, func(ctx context.Context) error {
 		attempts++
 		if attempts < 3 {
 			return WrapRetryable(errors.New("temporary"), CodeTimeout, "timeout")
@@ -182,7 +182,7 @@ func TestRetry_Success(t *testing.T) {
 
 func TestRetry_NonRetryable(t *testing.T) {
 	attempts := 0
-	err := Retry(context.Background(), RetryConfig{MaxRetries: 3, InitialBackoff: 10}, func(ctx context.Context) error {
+	err := Retry(t.Context(), RetryConfig{MaxRetries: 3, InitialBackoff: 10}, func(ctx context.Context) error {
 		attempts++
 		return New(CodeValidation, "invalid") // non-retryable
 	})
@@ -198,7 +198,7 @@ func TestRetry_NonRetryable(t *testing.T) {
 
 func TestRetry_MaxRetries(t *testing.T) {
 	attempts := 0
-	err := Retry(context.Background(), RetryConfig{MaxRetries: 2, InitialBackoff: 10, Multiplier: 1.0}, func(ctx context.Context) error {
+	err := Retry(t.Context(), RetryConfig{MaxRetries: 2, InitialBackoff: 10, Multiplier: 1.0}, func(ctx context.Context) error {
 		attempts++
 		return WrapRetryable(errors.New("always fail"), CodeTimeout, "timeout")
 	})
@@ -213,7 +213,7 @@ func TestRetry_MaxRetries(t *testing.T) {
 }
 
 func TestRetry_ContextCancelled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 
 	attempts := 0
 	go func() {
@@ -283,8 +283,8 @@ func TestDeadLetterQueue(t *testing.T) {
 	dlq := NewDeadLetterQueue(10, nil)
 
 	// Add entries
-	dlq.Add(context.Background(), "event1", New(CodeValidation, "invalid"), 3)
-	dlq.Add(context.Background(), "event2", New(CodeDatabase, "db error"), 5)
+	dlq.Add(t.Context(), "event1", New(CodeValidation, "invalid"), 3)
+	dlq.Add(t.Context(), "event2", New(CodeDatabase, "db error"), 5)
 
 	if dlq.Size() != 2 {
 		t.Errorf("expected size 2, got %d", dlq.Size())
@@ -297,9 +297,9 @@ func TestDeadLetterQueue(t *testing.T) {
 
 	// Test max size limit
 	dlq2 := NewDeadLetterQueue(2, nil)
-	dlq2.Add(context.Background(), "e1", New(CodeValidation, "err"), 1)
-	dlq2.Add(context.Background(), "e2", New(CodeValidation, "err"), 1)
-	dlq2.Add(context.Background(), "e3", New(CodeValidation, "err"), 1)
+	dlq2.Add(t.Context(), "e1", New(CodeValidation, "err"), 1)
+	dlq2.Add(t.Context(), "e2", New(CodeValidation, "err"), 1)
+	dlq2.Add(t.Context(), "e3", New(CodeValidation, "err"), 1)
 
 	if dlq2.Size() != 2 {
 		t.Errorf("expected size 2 after overflow, got %d", dlq2.Size())

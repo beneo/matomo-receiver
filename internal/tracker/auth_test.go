@@ -1,7 +1,6 @@
 package tracker
 
 import (
-	"context"
 	"testing"
 	"time"
 )
@@ -126,7 +125,7 @@ func TestMaskToken(t *testing.T) {
 
 func TestNoopAuthenticator(t *testing.T) {
 	auth := NewNoopAuthenticator()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Empty token should still be valid
 	result, err := auth.Authenticate(ctx, "", 1)
@@ -158,7 +157,7 @@ func TestAuthenticator_EmptyToken(t *testing.T) {
 	auth := NewAuthenticator(AuthConfig{
 		AllowAnonymous: true,
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 
 	result, err := auth.Authenticate(ctx, "", 1)
 	if err != nil {
@@ -189,7 +188,7 @@ func TestAuthenticator_InvalidFormat(t *testing.T) {
 	auth := NewAuthenticator(AuthConfig{
 		AllowAnonymous: true,
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Invalid format should be rejected
 	result, err := auth.Authenticate(ctx, "invalid", 1)
@@ -206,7 +205,7 @@ func TestAuthenticator_SuperUserToken(t *testing.T) {
 	auth := NewAuthenticator(AuthConfig{
 		SuperUserTokens: []string{superToken},
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 
 	result, err := auth.Authenticate(ctx, superToken, 1)
 	if err != nil {
@@ -309,7 +308,7 @@ func TestAuthValidator_ValidateRequest(t *testing.T) {
 		true, // requireCID
 		4*time.Hour,
 	)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Auth with full permissions should pass
 	authResult := &AuthResult{IsValid: true, CanSetIPTime: true}

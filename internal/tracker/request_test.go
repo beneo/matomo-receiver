@@ -1,7 +1,6 @@
 package tracker
 
 import (
-	"context"
 	"fmt"
 	"net/url"
 	"testing"
@@ -10,7 +9,7 @@ import (
 
 func TestRequestParser_Parse_RequiredFields(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	tests := []struct {
@@ -71,7 +70,7 @@ func TestRequestParser_Parse_RequiredFields(t *testing.T) {
 
 func TestRequestParser_Parse_VisitorID(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	tests := []struct {
@@ -143,7 +142,7 @@ func TestRequestParser_Parse_VisitorID(t *testing.T) {
 
 func TestRequestParser_Parse_EventType(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	tests := []struct {
@@ -233,7 +232,7 @@ func TestRequestParser_Parse_EventType(t *testing.T) {
 
 func TestRequestParser_Parse_NewParams(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	params := url.Values{
@@ -325,7 +324,7 @@ func TestRequestParser_Parse_NewParams(t *testing.T) {
 
 func TestRequestParser_Parse_GoalValidation(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	tests := []struct {
@@ -405,7 +404,7 @@ func TestRequestParser_NormalizesPHPEmptyZeroOrderID(t *testing.T) {
 
 func TestRequestParser_Parse_CustomDimensions(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	params := url.Values{
@@ -443,7 +442,7 @@ func TestRequestParser_Parse_CustomDimensions(t *testing.T) {
 
 func TestRequestParser_Parse_ForceNewVisit(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	params := url.Values{
@@ -470,7 +469,7 @@ func TestRequestParser_Parse_ForceNewVisit(t *testing.T) {
 
 func TestRequestParser_Parse_Timestamp(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	tests := []struct {
@@ -566,7 +565,7 @@ func TestRequestParser_Parse_Timestamp(t *testing.T) {
 
 func TestRequestParser_Parse_ProductView(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	params := url.Values{
@@ -605,7 +604,7 @@ func TestRequestParser_Parse_ProductView(t *testing.T) {
 
 func TestRequestParser_Parse_CustomVars(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	tests := []struct {
@@ -770,7 +769,7 @@ func TestGetUserIdHashed(t *testing.T) {
 // it replaces the visitor ID with SHA1(uid)[:16], matching PHP behavior.
 func TestRequestParser_UserIdOverwritesVisitorId(t *testing.T) {
 	parser := NewRequestParser(4 * time.Hour)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	tests := []struct {

@@ -1,7 +1,6 @@
 package starrocks
 
 import (
-	"context"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -20,7 +19,7 @@ func TestClientExecContext(t *testing.T) {
 		WithArgs("visitor1", int64(1)).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
-	_, err = client.ExecContext(context.Background(), "INSERT INTO matomo_log_visit (visitor_id, idsite) VALUES (?, ?)", "visitor1", int64(1))
+	_, err = client.ExecContext(t.Context(), "INSERT INTO matomo_log_visit (visitor_id, idsite) VALUES (?, ?)", "visitor1", int64(1))
 	if err != nil {
 		t.Fatalf("exec failed: %v", err)
 	}

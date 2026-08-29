@@ -1,7 +1,6 @@
 package tracker
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -10,7 +9,7 @@ import (
 
 func TestNoopVisitManager_GetOrCreateVisit(t *testing.T) {
 	vm := NewNoopVisitManager()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	now := time.Now()
 	req := &ParsedRequest{
@@ -58,7 +57,7 @@ func TestNoopVisitManager_GetOrCreateVisit(t *testing.T) {
 
 func TestNoopVisitManager_UpdateVisit(t *testing.T) {
 	vm := NewNoopVisitManager()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Should not error
 	err := vm.UpdateVisit(ctx, nil, nil)

@@ -1,7 +1,6 @@
 package starrocks
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -71,7 +70,7 @@ func TestMultiTableSinkInsert(t *testing.T) {
 	sqlMock.ExpectExec("INSERT INTO matomo_log_visit").WillReturnResult(sqlmock.NewResult(1, 1))
 	sqlMock.ExpectExec("INSERT INTO matomo_log_link_visit_action").WillReturnResult(sqlmock.NewResult(1, 1))
 
-	if err := sink.Insert(context.Background(), []model.Event{evt}); err != nil {
+	if err := sink.Insert(t.Context(), []model.Event{evt}); err != nil {
 		t.Fatalf("insert failed: %v", err)
 	}
 	if err := sqlMock.ExpectationsWereMet(); err != nil {

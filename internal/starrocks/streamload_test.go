@@ -2,7 +2,6 @@ package starrocks
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -40,7 +39,7 @@ func TestStreamLoadKeepsContractAcrossCrossHostRedirect(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 
 	body := []byte(`[{"idlink_va":1}]`)
-	if _, err := client.Load(context.Background(), "matomo_log_link_visit_action", body, WithLabel("batch-1-link")); err != nil {
+	if _, err := client.Load(t.Context(), "matomo_log_link_visit_action", body, WithLabel("batch-1-link")); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 	if gotAuth == "" {
@@ -89,7 +88,7 @@ func TestStreamLoadRetriesRunningLabelWithFixedLabelAndBody(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = client.Close() })
 	body := []byte(`[{"idvisit":2}]`)
-	response, err := client.Load(context.Background(), "matomo_log_visit", body, WithLabel("batch-2-visit"))
+	response, err := client.Load(t.Context(), "matomo_log_visit", body, WithLabel("batch-2-visit"))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -119,7 +118,7 @@ func TestStreamLoadCanDisableInternalRetries(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 
 	_, err := client.Load(
-		context.Background(),
+		t.Context(),
 		"matomo_log_visit",
 		[]byte(`[{"idvisit":2}]`),
 		WithLabel("batch-outer-retry"),
@@ -146,7 +145,7 @@ func TestStreamLoadRejectsSuccessfulResponseWithFilteredRows(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = client.Close() })
 	response, err := client.Load(
-		context.Background(),
+		t.Context(),
 		"matomo_log_action",
 		[]byte(`[{"idaction":1},{"idaction":2}]`),
 		WithLabel("batch-3-action"),

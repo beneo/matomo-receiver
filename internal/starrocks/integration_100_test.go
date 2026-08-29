@@ -32,7 +32,7 @@ const testSiteID = 99 // 使用独立的测试站点ID
 
 // TestIntegration100Requests 模拟 100 条请求并验证数据库字段
 func TestIntegration100Requests(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	redisAddr := os.Getenv("REDIS_TEST_ADDR")
 	if redisAddr == "" {

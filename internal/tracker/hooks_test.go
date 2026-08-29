@@ -21,7 +21,7 @@ func TestHookManager_Register(t *testing.T) {
 	}
 
 	// Execute and verify
-	err := m.Execute(context.Background(), HookBeforeParse, &HookData{})
+	err := m.Execute(t.Context(), HookBeforeParse, &HookData{})
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -47,7 +47,7 @@ func TestHookManager_Execute_MultipleHooks(t *testing.T) {
 		return nil
 	})
 
-	err := m.Execute(context.Background(), HookAfterParse, &HookData{})
+	err := m.Execute(t.Context(), HookAfterParse, &HookData{})
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -75,8 +75,8 @@ func TestHookManager_Execute_BeforeHook_AbortOnError(t *testing.T) {
 		return nil
 	})
 
-	err := m.Execute(context.Background(), HookBeforeParse, &HookData{})
-	if err != expectedErr {
+	err := m.Execute(t.Context(), HookBeforeParse, &HookData{})
+	if !errors.Is(err, expectedErr) {
 		t.Errorf("expected error %v, got %v", expectedErr, err)
 	}
 	if called {
@@ -96,7 +96,7 @@ func TestHookManager_Execute_AfterHook_ContinueOnError(t *testing.T) {
 		return nil
 	})
 
-	err := m.Execute(context.Background(), HookAfterParse, &HookData{})
+	err := m.Execute(t.Context(), HookAfterParse, &HookData{})
 	if err != nil {
 		t.Errorf("after hooks should not return error: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestHookManager_ClearAll(t *testing.T) {
 func TestHookManager_Execute_NoHooks(t *testing.T) {
 	m := NewHookManager()
 
-	err := m.Execute(context.Background(), HookBeforeParse, &HookData{})
+	err := m.Execute(t.Context(), HookBeforeParse, &HookData{})
 	if err != nil {
 		t.Errorf("executing with no hooks should not error: %v", err)
 	}

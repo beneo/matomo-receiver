@@ -1,7 +1,6 @@
 package starrocks
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -49,7 +48,7 @@ func TestBuildDomainLinkRow_NoActions(t *testing.T) {
 	adapter, cleanup := createTestAdapter(t)
 	defer cleanup()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	evt := &domain.Event{
@@ -97,7 +96,7 @@ func TestBuildDomainLinkRow_ContentTracking(t *testing.T) {
 	adapter, cleanup := createTestAdapter(t)
 	defer cleanup()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	evt := &domain.Event{
@@ -162,7 +161,7 @@ func TestBuildDomainLinkRow_ProductTracking(t *testing.T) {
 	adapter, cleanup := createTestAdapter(t)
 	defer cleanup()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 	price := 99.99
 
@@ -225,7 +224,7 @@ func TestBuildDomainLinkRow_EventTracking(t *testing.T) {
 	adapter, cleanup := createTestAdapter(t)
 	defer cleanup()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	evt := &domain.Event{
@@ -264,7 +263,7 @@ func TestBuildDomainLinkRow_AllFields(t *testing.T) {
 	adapter, cleanup := createTestAdapter(t)
 	defer cleanup()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 	price := 49.99
 
@@ -324,7 +323,7 @@ func TestBuildDomainLinkRow_CachedActions(t *testing.T) {
 	adapter, cleanup := createTestAdapter(t)
 	defer cleanup()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	evt := &domain.Event{
@@ -372,7 +371,7 @@ func TestBuildDomainLinkRow_MaxCategories(t *testing.T) {
 	adapter, cleanup := createTestAdapter(t)
 	defer cleanup()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	evt := &domain.Event{
@@ -420,7 +419,7 @@ func TestBuildDomainLinkRow_EmptyCategories(t *testing.T) {
 	adapter, cleanup := createTestAdapter(t)
 	defer cleanup()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 
 	evt := &domain.Event{

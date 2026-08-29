@@ -1,7 +1,6 @@
 package obs
 
 import (
-	"context"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +12,7 @@ import (
 func TestMetricsHandler(t *testing.T) {
 	InitMetrics()
 	h := MetricsHandler()
-	ctx := context.Background()
+	ctx := t.Context()
 	c := app.NewContext(0)
 
 	h(ctx, c)
@@ -85,7 +84,7 @@ func TestOperationalMetricsExposeGapDiagnosisSignals(t *testing.T) {
 	ObserveShutdownHits("queued_final_loss", 4)
 
 	c := app.NewContext(0)
-	MetricsHandler()(context.Background(), c)
+	MetricsHandler()(t.Context(), c)
 	body := string(c.Response.Body())
 	for _, required := range []string{
 		`matomo_receiver_intake_hits_total{mode="bulk",result="accepted"}`,

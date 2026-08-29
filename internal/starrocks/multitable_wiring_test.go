@@ -108,7 +108,7 @@ func TestMultiTableSinkDoesNotBackfillPreviousLink(t *testing.T) {
 		"matomo_log_visit", "matomo_log_action", "matomo_log_link_visit_action",
 		visitStore, actionCache)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	visitorID := "1122334455667788"
 	t1 := time.Date(2026, 7, 2, 2, 1, 8, 568468000, time.UTC) // 微秒精度，模拟真实 server_time
 

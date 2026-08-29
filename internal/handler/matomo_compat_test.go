@@ -725,7 +725,7 @@ func TestMatomoCompat_RealProductionRequest_SmartCampus(t *testing.T) {
 		Headers:     headers,
 	}
 
-	parsed, err := parser.Parse(context.Background(), req)
+	parsed, err := parser.Parse(t.Context(), req)
 	if err != nil {
 		t.Fatalf("parse error: %v", err)
 	}
@@ -836,7 +836,7 @@ func TestMatomoCompat_RealProductionRequest_WithPerformanceTiming(t *testing.T) 
 		},
 	}
 
-	parsed, err := parser.Parse(context.Background(), req)
+	parsed, err := parser.Parse(t.Context(), req)
 	if err != nil {
 		t.Fatalf("parse error: %v", err)
 	}

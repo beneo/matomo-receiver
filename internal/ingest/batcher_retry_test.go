@@ -93,7 +93,7 @@ func TestFlushRetriesTransientFailure(t *testing.T) {
 	defer b.Close()
 
 	evt := model.Event{EventID: "retry-evt", SiteID: 1, VisitorID: "aabbccddeeff0011", EventTime: time.Now()}
-	if err := b.Submit(context.Background(), evt); err != nil {
+	if err := b.Submit(t.Context(), evt); err != nil {
 		t.Fatalf("submit: %v", err)
 	}
 
@@ -128,7 +128,7 @@ func TestFlushPreparesTranslationOnceBeforeWriteRetries(t *testing.T) {
 	b.Start()
 	defer b.Close()
 
-	if err := b.Submit(context.Background(), model.Event{
+	if err := b.Submit(t.Context(), model.Event{
 		EventID:   "prepare-once",
 		SiteID:    1,
 		VisitorID: "aabbccddeeff0011",
@@ -166,7 +166,7 @@ func TestFlushDoesNotDropPreparedBatchAfterFiniteAttempts(t *testing.T) {
 	b.Start()
 	defer b.Close()
 
-	if err := b.Submit(context.Background(), model.Event{
+	if err := b.Submit(t.Context(), model.Event{
 		EventID:   "retry-past-three",
 		SiteID:    1,
 		VisitorID: "aabbccddeeff0011",

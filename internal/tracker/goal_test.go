@@ -1,7 +1,6 @@
 package tracker
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -10,7 +9,7 @@ import (
 
 func TestNoopGoalManager_ProcessGoals(t *testing.T) {
 	gm := NewNoopGoalManager()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	req := &ParsedRequest{
 		SiteID: 1,
@@ -40,7 +39,7 @@ func TestNoopGoalManager_ProcessGoals(t *testing.T) {
 
 func TestGoalManager_ExplicitGoal(t *testing.T) {
 	gm := NewGoalManager(GoalManagerConfig{})
-	ctx := context.Background()
+	ctx := t.Context()
 
 	goalID := 5
 	revenue := 99.99
@@ -286,7 +285,7 @@ func TestGoalManager_ParseEcommerceItems(t *testing.T) {
 
 func TestGoalManager_Ecommerce(t *testing.T) {
 	gm := NewGoalManager(GoalManagerConfig{})
-	ctx := context.Background()
+	ctx := t.Context()
 
 	subtotal := 100.00
 	tax := 8.00

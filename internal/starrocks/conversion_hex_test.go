@@ -1,7 +1,6 @@
 package starrocks
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -50,7 +49,7 @@ func TestConversionInsertsUseHexVisitorID(t *testing.T) {
 	mock.ExpectExec("INSERT INTO matomo_log_conversion_unique ").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("INSERT INTO matomo_log_conversion_item ").WillReturnResult(sqlmock.NewResult(0, 1))
 
-	ctx := context.Background()
+	ctx := t.Context()
 	if err := w.insertConversions(ctx, []ConversionRow{conv}); err != nil {
 		t.Fatalf("insertConversions: %v", err)
 	}

@@ -1,7 +1,6 @@
 package lifecycle
 
 import (
-	"context"
 	"errors"
 	"testing"
 	"time"
@@ -142,9 +141,7 @@ func TestSingleWriterLeaseMaintenanceReportsOwnershipLoss(t *testing.T) {
 		t.Fatalf("Acquire = %v, %v", acquired, err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	lost := lease.Maintain(ctx)
+	lost := lease.Maintain(t.Context())
 	if err := client.Set(t.Context(), "receiver:lease", "replacement-owner", time.Second).Err(); err != nil {
 		t.Fatalf("replace owner: %v", err)
 	}
