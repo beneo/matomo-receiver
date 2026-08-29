@@ -2,11 +2,12 @@ package cache
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -120,12 +121,8 @@ func MergeStatePublications(publications ...StatePublication) StatePublication {
 		merged.Strings = append(merged.Strings, publication.Strings...)
 		merged.Hashes = append(merged.Hashes, publication.Hashes...)
 	}
-	sort.Slice(merged.Strings, func(left, right int) bool {
-		return merged.Strings[left].Key < merged.Strings[right].Key
-	})
-	sort.Slice(merged.Hashes, func(left, right int) bool {
-		return merged.Hashes[left].Key < merged.Hashes[right].Key
-	})
+	slices.SortFunc(merged.Strings, compareAbsoluteStringStateKey)
+	slices.SortFunc(merged.Hashes, compareAbsoluteHashStateKey)
 	return merged
 }
 
@@ -236,9 +233,7 @@ func (c *ActionCache) StatePublication(entries []*ActionEntry) StatePublication 
 			TTLMillis: c.ttl.Milliseconds(),
 		})
 	}
-	sort.Slice(publication.Strings, func(left, right int) bool {
-		return publication.Strings[left].Key < publication.Strings[right].Key
-	})
+	slices.SortFunc(publication.Strings, compareAbsoluteStringStateKey)
 	return publication
 }
 
@@ -282,13 +277,17 @@ func (b *VisitBatch) StatePublication() (StatePublication, error) {
 			publication.Hashes = append(publication.Hashes, state)
 		}
 	}
-	sort.Slice(publication.Strings, func(left, right int) bool {
-		return publication.Strings[left].Key < publication.Strings[right].Key
-	})
-	sort.Slice(publication.Hashes, func(left, right int) bool {
-		return publication.Hashes[left].Key < publication.Hashes[right].Key
-	})
+	slices.SortFunc(publication.Strings, compareAbsoluteStringStateKey)
+	slices.SortFunc(publication.Hashes, compareAbsoluteHashStateKey)
 	return publication, nil
+}
+
+func compareAbsoluteStringStateKey(left, right AbsoluteStringState) int {
+	return cmp.Compare(left.Key, right.Key)
+}
+
+func compareAbsoluteHashStateKey(left, right AbsoluteHashState) int {
+	return cmp.Compare(left.Key, right.Key)
 }
 
 func milliseconds(value int64) time.Duration {

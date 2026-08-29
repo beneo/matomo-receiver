@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -233,7 +233,7 @@ func runLoad(endpoint string, bodies [][]byte) (loadSummary, error) {
 		}
 	}
 
-	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+	slices.Sort(durations)
 	offeredHits := len(bodies) * contractHitsPerSecond
 	span := lastCompletion.Sub(start).Seconds()
 	denominator := float64(len(bodies))

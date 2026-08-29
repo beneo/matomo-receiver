@@ -8,7 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -260,9 +260,9 @@ func assertJSONRowKeys(t *testing.T, table string, row map[string]any, want []st
 	for key := range row {
 		got = append(got, key)
 	}
-	sort.Strings(got)
-	want = append([]string(nil), want...)
-	sort.Strings(want)
+	slices.Sort(got)
+	want = slices.Clone(want)
+	slices.Sort(want)
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("%s JSON keys mismatch\n got: %v\nwant: %v", table, got, want)
 	}

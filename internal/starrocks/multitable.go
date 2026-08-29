@@ -1,9 +1,10 @@
 package starrocks
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -503,18 +504,18 @@ func (m *MultiTableSink) Prepare(ctx context.Context, events []model.Event) (ing
 		publishKeys[key] = struct{}{}
 		publishActionEntries = append(publishActionEntries, entry)
 	}
-	sort.Slice(publishActionEntries, func(left, right int) bool {
-		if publishActionEntries[left].Type != publishActionEntries[right].Type {
-			return publishActionEntries[left].Type < publishActionEntries[right].Type
-		}
-		return publishActionEntries[left].Name < publishActionEntries[right].Name
+	slices.SortFunc(publishActionEntries, func(left, right *cache.ActionEntry) int {
+		return cmp.Or(
+			cmp.Compare(left.Type, right.Type),
+			cmp.Compare(left.Name, right.Name),
+		)
 	})
 	frozenVisitRows := make([]visitRow, 0, len(visitRows))
 	for _, row := range visitRows {
 		frozenVisitRows = append(frozenVisitRows, row)
 	}
-	sort.Slice(frozenVisitRows, func(left, right int) bool {
-		return frozenVisitRows[left].VisitID < frozenVisitRows[right].VisitID
+	slices.SortFunc(frozenVisitRows, func(left, right visitRow) int {
+		return cmp.Compare(left.VisitID, right.VisitID)
 	})
 	frozenVisitEventIDs := make([][]string, 0, len(frozenVisitRows))
 	for _, row := range frozenVisitRows {
@@ -640,11 +641,11 @@ func orderKeysForEvents(events []model.Event) []tracker.OrderKey {
 	for key := range unique {
 		keys = append(keys, key)
 	}
-	sort.Slice(keys, func(left, right int) bool {
-		if keys[left].SiteID != keys[right].SiteID {
-			return keys[left].SiteID < keys[right].SiteID
-		}
-		return keys[left].OrderID < keys[right].OrderID
+	slices.SortFunc(keys, func(left, right tracker.OrderKey) int {
+		return cmp.Or(
+			cmp.Compare(left.SiteID, right.SiteID),
+			cmp.Compare(left.OrderID, right.OrderID),
+		)
 	})
 	return keys
 }

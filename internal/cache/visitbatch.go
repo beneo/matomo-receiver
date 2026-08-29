@@ -1,11 +1,12 @@
 package cache
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/beneo/matomo-receiver/internal/idgen"
@@ -90,12 +91,12 @@ func (b *VisitBatch) Prefetch(ctx context.Context, requests []VisitRequest) erro
 		return nil
 	}
 
-	sort.Strings(visitKeys)
-	sort.Slice(profileIdentities, func(i, j int) bool {
-		if profileIdentities[i].siteID != profileIdentities[j].siteID {
-			return profileIdentities[i].siteID < profileIdentities[j].siteID
-		}
-		return profileIdentities[i].visitorID < profileIdentities[j].visitorID
+	slices.Sort(visitKeys)
+	slices.SortFunc(profileIdentities, func(left, right visitorProfileIdentity) int {
+		return cmp.Or(
+			cmp.Compare(left.siteID, right.siteID),
+			cmp.Compare(left.visitorID, right.visitorID),
+		)
 	})
 
 	pipe := b.store.redis.Pipeline()

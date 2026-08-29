@@ -6,7 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"hash/crc32"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -439,7 +439,7 @@ func (c *ActionCache) ResolveBatchPipelined(ctx context.Context, actions []Actio
 			}
 		}
 	}
-	sort.Strings(needCreate)
+	slices.Sort(needCreate)
 
 	if c.factSource != nil && len(needCreate) > 0 {
 		factKeys := make([]ActionFactKey, 0, len(needCreate))

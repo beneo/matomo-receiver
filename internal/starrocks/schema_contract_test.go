@@ -2,7 +2,7 @@ package starrocks
 
 import (
 	"database/sql/driver"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 
@@ -187,8 +187,8 @@ func TestReceiverSchemaContractMatchesFrozenPayloadsAndCurrentKeys(t *testing.T)
 			}
 			gotColumns = append(gotColumns, column.name)
 		}
-		sort.Strings(gotColumns)
-		sort.Strings(wantColumns)
+		slices.Sort(gotColumns)
+		slices.Sort(wantColumns)
 		if strings.Join(gotColumns, "\x00") != strings.Join(wantColumns, "\x00") {
 			t.Errorf("%s contract/payload columns differ\n got: %v\nwant: %v", contract.table, gotColumns, wantColumns)
 		}

@@ -6,7 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -388,7 +388,7 @@ func attributeRejectedRows(
 			}
 		}
 	}
-	sort.Ints(result.rowIndexes)
+	slices.Sort(result.rowIndexes)
 	return result, nil
 }
 
