@@ -100,3 +100,14 @@ Stream Load 累计全部 `result="success"`、`retry="false"`——**零重试**
 **1. 3 副本拓扑验证 — 已完成（真生产集群）。** 在生产 StarRocks 集群（3 BE）建隔离库 `matomo_receiver_test_3rep`（`replication_num=3` 原样），linux/amd64 测试二进制在生产宿主机上以生产同款路径执行（SQL 经 tiproxy、Stream Load 打 FE `10.2.0.101:8030`）：`TestIntegration100Requests`、schema 契约、五个 SQL 事实源测试全部 PASS；32 个 STREAM_LOAD 作业全 FINISHED、0 过滤。随后精确删库（残留 0）、移除临时 Redis 与二进制，生产 receiver 与 sync-data 全程未受影响（/ready 200、restarts=0）。
 
 **2. 性能验收 — 成对 A/B 完成，绝对值受宿主机限制。** 详见 [performance.md](performance.md) 2026-08-30 节：同一高负载宿主机上 HEAD vs 重构前基线 `ec091e9` 成对 60 秒，HEAD 各项持平或更好（861.5 vs 832.6 hit/s，p95 1818 vs 2001 ms）——**重构无性能回归**。正确性部分完全达标：全部 81,240 hit 被处理，六表行数精确等于夹具预期（82,808 / 80,820 / 80,400 / 12,420 / 420 / 840），0 invalid / 0 503 / 0 过滤 / 0 重试，队列与恢复记录归零。**残余欠账仅一项**：1,354 hit/s 绝对值需在空闲宿主机上复验（本次 load ≈ 12.5/12 核，08-27 基准是空闲机；A/B 已证明达不到与代码无关）。
+
+## T+10h 线上核对（2026-08-30 11:23）
+
+- 容器 digest 仍为 `9334c120…`，`restarts=0`、healthy；`/ready` `/health` 均 200；`main` 相对已部署代码仅多两个 docs 提交（二进制等同），未做无意义重启。
+- `flush_age=3s`、队列 4（在途）、租约持有；自部署起 10,377 个 Batch 翻译成功、0 失败；26,666 次首发 Stream Load 成功。
+- **写入量同比 +43%**：今天 01:07–11:23（新版本）link 表 226,459 行 vs 昨天同时段（旧版本）158,761 行；最新落库滞后 ≈1 秒。
+- 部署后导入作业 289 个，**全部 STREAM_LOAD / FINISHED / 0 过滤**，无 INSERT、无 CANCELLED。
+- **固定 label 重放合同首次生产实战**：03:32 / 03:54 / 05:13 共 9 次 BE 瞬时故障（`context deadline exceeded`、一次 HTML 400），每次首发实际已提交、同 label 重放以 `label already finished` 终结——零丢失、零重复、全部自愈，错误率 0.034%。
+- `sync-data-app` 容器 ID 未变。
+
+同时完成工作区清理：删除已合并分支（`refactor/modern-go-1.25`、`feat/starrocks-partition-3replica-backfill`）与 2025-12 遗留的未跟踪构建产物（`server` 39MB、`bin/matomo-receiver` 27MB、旧日志），工作区仅剩 `main` 且干净。
