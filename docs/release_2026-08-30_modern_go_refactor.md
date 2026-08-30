@@ -93,8 +93,10 @@ Stream Load 累计全部 `result="success"`、`retry="false"`——**零重试**
 
 > 注：`information_schema.loads` 的 `SUM(SINK_ROWS)` 与实际新增行数对不上（16 vs 90），该字段在 3.4.5 上对 Stream Load 统计似不完整。落库判定以**直接行数**与**时间新鲜度**为准，未采信该字段。
 
-## 未覆盖的门禁
+## 门禁补验（发布后当日完成）
 
-`deploy/docker/README.md` 要求发布前完成「代码、真集群、性能和 Linux 镜像验证」。其中**性能验收未重跑**——计划要求持续 1,354 hits/s 覆盖全链路，本次未执行。理由是本次为行为保持型重构且等价性已由审计与真集群测试证明，但这仍是一条**未满足的门禁**，记录在此。
+发布时两条门禁欠账，均已在 2026-08-30 补上：
 
-集成测试跑在本地单 BE allin1（`replication_num` 由 3 降为 1），未在 3 副本拓扑上验证。
+**1. 3 副本拓扑验证 — 已完成（真生产集群）。** 在生产 StarRocks 集群（3 BE）建隔离库 `matomo_receiver_test_3rep`（`replication_num=3` 原样），linux/amd64 测试二进制在生产宿主机上以生产同款路径执行（SQL 经 tiproxy、Stream Load 打 FE `10.2.0.101:8030`）：`TestIntegration100Requests`、schema 契约、五个 SQL 事实源测试全部 PASS；32 个 STREAM_LOAD 作业全 FINISHED、0 过滤。随后精确删库（残留 0）、移除临时 Redis 与二进制，生产 receiver 与 sync-data 全程未受影响（/ready 200、restarts=0）。
+
+**2. 性能验收 — 成对 A/B 完成，绝对值受宿主机限制。** 详见 [performance.md](performance.md) 2026-08-30 节：同一高负载宿主机上 HEAD vs 重构前基线 `ec091e9` 成对 60 秒，HEAD 各项持平或更好（861.5 vs 832.6 hit/s，p95 1818 vs 2001 ms）——**重构无性能回归**。正确性部分完全达标：全部 81,240 hit 被处理，六表行数精确等于夹具预期（82,808 / 80,820 / 80,400 / 12,420 / 420 / 840），0 invalid / 0 503 / 0 过滤 / 0 重试，队列与恢复记录归零。**残余欠账仅一项**：1,354 hit/s 绝对值需在空闲宿主机上复验（本次 load ≈ 12.5/12 核，08-27 基准是空闲机；A/B 已证明达不到与代码无关）。
